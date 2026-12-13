@@ -1,0 +1,31 @@
+[package]
+name = "diskah"
+description = "See what is taking up space on your drives, as a treemap"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+diskah-core = { workspace = true, features = ["serde"] }
+eframe = { version = "0.38", features = ["persistence"] }
+egui_extras = "0.38"
+rfd = "0.18"
+serde = { version = "1", features = ["derive"] }
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Com",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
+    "Win32_UI_Shell_Common",
+] }
+
+[build-dependencies]
+winresource = "0.1"
+
+[dev-dependencies]
+diskah-core = { workspace = true, features = ["test-support"] }
+egui_kittest = { version = "0.38", features = ["wgpu"] }
+tempfile = "3.27"

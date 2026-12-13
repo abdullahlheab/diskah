@@ -1,0 +1,120 @@
+//! Pictures for the README, drawn from made-up files so nobody's real folders
+//! end up in them:
+//!
+//! ```text
+//! cargo test -p diskah screenshots -- --ignored
+//! ```
+
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use diskah_core::{Scan, Tree};
+use eframe::egui::{Theme, UiBuilder, pos2};
+use egui_kittest::Harness;
+use egui_kittest::kittest::Queryable;
+
+use crate::drives::Drive;
+use crate::results::Results;
+use crate::settings::Settings;
+use crate::theme;
+
+const GB: f64 = 1e9;
+
+/// Adds `count` files of varied sizes that make up about `total` bytes.
+fn add(files: &mut Vec<(String, u64)>, folder: &str, names: &[&str], count: usize, total: f64) {
+    // A falling curve with some jitter looks like real folders do.
+    let share = |i: usize| {
+        let jitter = 0.6 + ((i * 7919 + folder.len() * 104_729) % 997) as f64 / 997.0 * 0.8;
+        jitter / (i as f64 + 2.0).powf(0.8)
+    };
+    let sum: f64 = (0..count).map(share).sum();
+    for i in 0..count {
+        let name = names[i % names.len()].replace('#', &format!("{:03}", i + 1));
+        files.push((format!("{folder}/{name}"), (share(i) / sum * total) as u64));
+    }
+}
+
+fn tree() -> Tree {
+    let mut files = Vec::new();
+    let mut put = |folder: &str, names: &[&str], count, gb: f64| {
+        add(&mut files, folder, names, count, gb * GB);
+    };
+    put("Games/Starfall Odyssey/data", &["world_#.pak", "audio_#.bank"], 46, 92.0);
+    put("Games/Starfall Odyssey/bin", &["engine_#.dll", "Starfall.exe"], 14, 1.4);
+    put("Games/Kart Legends/content", &["track_#.pak"], 24, 31.0);
+    put("Games/Deep Harbor", &["level_#.bundle", "harbor_#.dll"], 30, 18.5);
+    put("Videos/Holiday 2025", &["clip_#.mp4", "drone_#.mov"], 38, 64.0);
+    put("Videos/Screen recordings", &["recording_#.mkv"], 17, 27.0);
+    put("Videos/Exports", &["final_#.mp4"], 9, 12.0);
+    put("Photos/2024/Mountains", &["IMG_#.cr3", "IMG_#.jpg"], 160, 21.0);
+    put("Photos/2024/City", &["IMG_#.jpg"], 120, 8.2);
+    put("Photos/2025/Garden", &["IMG_#.cr3", "IMG_#.jpg"], 140, 17.0);
+    put("Backups/Laptop", &["backup_#.zip"], 12, 48.0);
+    put("Backups/Phone", &["phone_#.tar"], 6, 14.0);
+    put("Virtual machines/Ubuntu", &["disk_#.vhdx"], 3, 36.0);
+    put("Virtual machines/Installers", &["ubuntu_#.iso"], 4, 13.0);
+    put("Projects/website/node_modules", &["chunk_#.js", "pack_#.map"], 220, 2.6);
+    put("Projects/simulator/target/debug", &["sim_#.rlib", "sim_#.pdb", "sim_#.o"], 130, 16.0);
+    put("Projects/simulator/results", &["run_#.csv", "run_#.parquet"], 60, 9.5);
+    put("Music", &["track_#.flac", "track_#.mp3"], 210, 11.0);
+    put("Documents/Scans", &["scan_#.pdf"], 70, 2.1);
+    let files: Vec<_> = files.iter().map(|(path, size)| (path.as_str(), *size)).collect();
+    Tree::from_files(PathBuf::from(r"D:\"), &files)
+}
+
+fn results(theme: Theme) -> Harness<'static, Results> {
+    let scan = Scan { tree: tree(), elapsed: Duration::from_millis(340), unreadable: Vec::new() };
+    let drive = Drive {
+        path: PathBuf::from(r"D:\"),
+        label: "Data".to_owned(),
+        total: 1_000_000_000_000,
+        free: 520_000_000_000,
+    };
+    let mut harness = Harness::builder()
+        .with_size([1280.0, 780.0])
+        .with_pixels_per_point(1.5)
+        .with_theme(theme)
+        .wgpu()
+        .build_ui_state(
+            |ui, results: &mut Results| {
+                // The harness leaves a margin around everything.
+                let window = ui.ctx().content_rect();
+                ui.scope_builder(UiBuilder::new().max_rect(window), |ui| {
+                    ui.set_clip_rect(window);
+                    results.show(ui, &Settings::default());
+                });
+            },
+            Results::new(scan, Some(drive)),
+        );
+    theme::install(&harness.ctx);
+    harness.run_steps(4);
+    harness
+}
+
+fn save(harness: &mut Harness<'_, Results>, name: &str) {
+    harness.run_steps(3);
+    let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/images");
+    std::fs::create_dir_all(&folder).unwrap();
+    harness.render().unwrap().save(folder.join(name)).unwrap();
+}
+
+#[test]
+#[ignore = "writes the README's pictures"]
+fn light_and_dark() {
+    for (theme, name) in [(Theme::Light, "light.png"), (Theme::Dark, "dark.png")] {
+        let mut harness = results(theme);
+        harness.hover_at(pos2(505.0, 560.0));
+        harness.run_steps(6);
+        save(&mut harness, name);
+    }
+}
+
+#[test]
+#[ignore = "writes the README's pictures"]
+fn file_types() {
+    let mut harness = results(Theme::Dark);
+    harness.get_by_label("File types").click();
+    harness.run_steps(3);
+    harness.get_by_label(".pak").click();
+    save(&mut harness, "file-types.png");
+}

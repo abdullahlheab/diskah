@@ -1,0 +1,174 @@
+use std::path::{Path, PathBuf};
+
+use diskah_core::format_size;
+use eframe::egui::{
+    self, Align, CornerRadius, Layout, RichText, Role, ScrollArea, Sense, Stroke, StrokeKind, Ui,
+    UiBuilder, WidgetInfo,
+};
+
+use crate::app::top_bar;
+use crate::drives::{self, Drive};
+use crate::settings::Settings;
+use crate::task::Task;
+use crate::theme;
+
+pub enum Action {
+    Scan(PathBuf),
+    OpenSettings,
+}
+
+/// The start screen: pick a drive or folder.
+pub struct Home {
+    drives: Vec<Drive>,
+    loading: Option<Task<Vec<Drive>>>,
+    picking: Option<Task<Option<PathBuf>>>,
+    error: Option<String>,
+}
+
+impl Home {
+    pub fn new(ctx: &egui::Context, error: Option<String>) -> Self {
+        Self {
+            drives: Vec::new(),
+            loading: Some(Task::spawn(ctx, drives::list)),
+            picking: None,
+            error,
+        }
+    }
+
+    pub fn show(&mut self, ui: &mut Ui, settings: &Settings) -> Option<Action> {
+        let mut action = None;
+        if let Some(drives) = self.loading.as_ref().and_then(Task::poll) {
+            self.drives = drives;
+            self.loading = None;
+        }
+        if let Some(picked) = self.picking.as_ref().and_then(Task::poll) {
+            self.picking = None;
+            action = picked.map(Action::Scan);
+        }
+        let dropped = ui.ctx().input(|input| {
+            let mut paths = input.raw.dropped_files.iter().map(|file| file.path());
+            paths.find(|path| path.is_dir()).map(Path::to_owned)
+        });
+        if let Some(folder) = dropped {
+            action = Some(Action::Scan(folder));
+        }
+
+        top_bar(
+            ui,
+            |_| {},
+            |ui| {
+                if ui.button("Settings").clicked() {
+                    action = Some(Action::OpenSettings);
+                }
+            },
+        );
+        egui::CentralPanel::default().show(ui, |ui| {
+            ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+                ui.vertical_centered(|ui| {
+                    ui.set_max_width(520.0);
+                    ui.with_layout(Layout::top_down(Align::Min), |ui| {
+                        self.contents(ui, settings, &mut action);
+                    });
+                });
+            });
+        });
+        action
+    }
+
+    fn contents(&mut self, ui: &mut Ui, settings: &Settings, action: &mut Option<Action>) {
+        let palette = theme::palette(ui);
+        ui.add_space(24.0);
+        ui.heading("What is taking up space?");
+        ui.label(RichText::new("Pick a drive, or any folder.").color(palette.ink_soft));
+        ui.add_space(12.0);
+
+        if let Some(error) = &self.error {
+            ui.colored_label(palette.danger, error);
+            ui.add_space(8.0);
+        }
+        if self.loading.is_some() {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.weak("Looking for drives…");
+            });
+        }
+        for drive in &self.drives {
+            if drive_card(ui, drive) {
+                *action = Some(Action::Scan(drive.path.clone()));
+            }
+        }
+
+        ui.add_space(4.0);
+        let choose = egui::Button::new("Choose a folder…").min_size(egui::vec2(140.0, 32.0));
+        if ui.add_enabled(self.picking.is_none(), choose).clicked() {
+            self.picking = Some(Task::spawn(ui.ctx(), || rfd::FileDialog::new().pick_folder()));
+        }
+
+        let recent: Vec<_> = settings
+            .recent
+            .iter()
+            .filter(|folder| !self.drives.iter().any(|drive| drive.path == **folder))
+            .collect();
+        if !recent.is_empty() {
+            ui.add_space(18.0);
+            ui.label(RichText::new("Recent").color(palette.ink_soft));
+            for folder in recent {
+                let label = egui::Label::new(
+                    RichText::new(folder.display().to_string()).color(palette.accent),
+                );
+                let link = ui.add(label.truncate().sense(Sense::click()));
+                if link.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                    *action = Some(Action::Scan(folder.clone()));
+                }
+            }
+        }
+    }
+}
+
+/// A clickable card with a usage bar. Returns whether it was clicked.
+fn drive_card(ui: &mut Ui, drive: &Drive) -> bool {
+    let palette = theme::palette(ui);
+    let letter = drive.path.display().to_string();
+    let letter = letter.trim_end_matches('\\');
+    let title = match drive.label.as_str() {
+        "" => letter.to_owned(),
+        label => format!("{label} ({letter})"),
+    };
+
+    let size = egui::vec2(ui.available_width(), 68.0);
+    let (rect, response) = ui.allocate_exact_size(size, Sense::click());
+    response.widget_info(|| WidgetInfo::labeled(Role::Button, true, &title));
+    let active = response.hovered() || response.has_focus();
+    let fill = if active { palette.hover } else { palette.surface };
+    let stroke = Stroke::new(1.0, if active { palette.accent } else { palette.line });
+    ui.painter().rect(rect, CornerRadius::same(8), fill, stroke, StrokeKind::Inside);
+
+    let inner = rect.shrink2(egui::vec2(14.0, 11.0));
+    // A separate Ui, since this space is already taken by the card itself.
+    let mut card = ui.new_child(UiBuilder::new().max_rect(inner));
+    card.horizontal(|ui| {
+        ui.strong(title);
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            let free = format!("{} free of {}", format_size(drive.free), format_size(drive.total));
+            ui.label(RichText::new(free).color(palette.ink_soft));
+        });
+    });
+    let share = if drive.total == 0 { 0.0 } else { drive.used() as f32 / drive.total as f32 };
+    usage_bar(&mut card, share, 8.0);
+    ui.add_space(4.0);
+    response.on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
+}
+
+/// A horizontal bar filled up to `share`, across the available width.
+pub fn usage_bar(ui: &mut Ui, share: f32, height: f32) {
+    let palette = theme::palette(ui);
+    let (rect, _) =
+        ui.allocate_exact_size(egui::vec2(ui.available_width(), height), Sense::hover());
+    let round = CornerRadius::same((height / 2.0) as u8);
+    ui.painter().rect_filled(rect, round, palette.line);
+    let mut filled = rect;
+    filled.set_width(rect.width() * share.clamp(0.0, 1.0));
+    if filled.width() >= 1.0 {
+        ui.painter().rect_filled(filled, round, palette.accent);
+    }
+}

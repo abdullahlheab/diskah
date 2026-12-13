@@ -1,0 +1,17 @@
+//! Scanning and layout engine behind diskah.
+//!
+//! [`scan`] walks a folder in parallel and returns a [`Tree`] with sizes
+//! already added up. [`treemap::layout`] turns any folder in that tree into
+//! rectangles. Nothing in this crate draws, deletes or modifies anything.
+
+mod format;
+mod kind;
+mod scan;
+mod sys;
+mod tree;
+pub mod treemap;
+
+pub use format::{format_count, format_date, format_size};
+pub use kind::{Kind, KindTotal, Kinds, extension, totals_by_extension};
+pub use scan::{Progress, Scan, ScanError, scan};
+pub use tree::{Flags, Metric, Node, NodeId, ROOT, Tree};

@@ -1,0 +1,27 @@
+[package]
+name = "diskah-core"
+description = "Directory scanning, size accounting and treemap layout for diskah"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[features]
+serde = ["dep:serde"]
+# Builds trees from plain lists, for tests that need no disk.
+test-support = []
+
+[dependencies]
+rayon = "1.12"
+serde = { version = "1", features = ["derive"], optional = true }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Storage_FileSystem",
+    "Win32_Security",
+] }
+
+[dev-dependencies]
+tempfile = "3.27"
