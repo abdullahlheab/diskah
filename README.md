@@ -13,8 +13,9 @@ colour says what kind of file it is.
 - **Fast.** 1.46 million files on an NVMe drive take about 10 seconds, or a little under a minute
   the first time, before Windows has the folders in memory. No administrator rights needed.
 - **Honest sizes.** Counts the space files really take on the drive: compressed and sparse files at
-  their true size, hard links once, online-only OneDrive files as nothing. It also says how much it
-  could not see.
+  their true size, hard links once, online-only OneDrive files as nothing.
+- **Nothing missing.** Space that ordinary programs cannot look into gets its own striped block, so
+  the total for a drive matches what Windows says is used.
 - **Three ways in.** Browse folder by folder, list the 500 largest files, or pick a file type and see
   where all of it is.
 - **Careful deleting.** To the Recycle Bin by default. The settings can turn deleting off, or add
@@ -47,8 +48,11 @@ Then run `diskah`, or `diskah D:\some\folder` to go straight to one folder.
 
 ## Good to know
 
-- Some folders belong to Windows and cannot be read, so the total is lower than what Explorer shows
-  as used. The status bar says how many there are, and the difference when you scan a whole drive.
+- "Hidden by Windows" is the difference between what Windows says is used and what diskah could
+  read. Microsoft Store apps and the drive's own file index are measured and listed separately. The
+  rest is restore points and folders that only administrators may read, and diskah cannot tell those
+  apart. The block appears when you scan a whole NTFS drive, and nothing in it can be deleted from
+  diskah.
 - Windows sometimes lists an old size for a file that has been changed but not opened since. diskah
   shows what Windows lists, since opening every file to check would be many times slower.
 - Links to other folders are shown but not followed, so nothing is counted twice.

@@ -3,8 +3,8 @@ use std::sync::Arc;
 
 use diskah_core::Kind;
 use eframe::egui::{
-    self, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Modal, Stroke,
-    Style, TextStyle, Theme, Ui, Visuals,
+    self, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Modal, Painter,
+    Rect, Stroke, StrokeKind, Style, TextStyle, Theme, Ui, Visuals, pos2,
 };
 
 /// Colours for one appearance.
@@ -70,6 +70,22 @@ impl Palette {
             Kind::Other => self.other,
         }
     }
+}
+
+/// Stripes, for space that is in use but holds no file anyone could open.
+pub fn fill_hidden(painter: &Painter, palette: &Palette, rect: Rect, rounding: f32, faded: bool) {
+    let strength = if faded { 0.2 } else { 0.55 };
+    let stripe = palette.surface.lerp_to_gamma(palette.other, strength);
+    let gap = if rect.width().min(rect.height()) > 14.0 { 8.0 } else { 4.0 };
+    painter.rect_filled(rect, rounding, palette.surface);
+    let clipped = painter.with_clip_rect(rect.intersect(painter.clip_rect()));
+    let mut x = rect.left() + gap / 2.0;
+    while x < rect.right() + rect.height() {
+        let ends = [pos2(x, rect.top()), pos2(x - rect.height(), rect.bottom())];
+        clipped.line_segment(ends, Stroke::new(1.0, stripe));
+        x += gap;
+    }
+    painter.rect_stroke(rect, rounding, Stroke::new(1.0, stripe), StrokeKind::Inside);
 }
 
 pub fn palette(ui: &Ui) -> &'static Palette {

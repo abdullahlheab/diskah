@@ -110,7 +110,7 @@ impl Kinds {
                 kinds[id as usize] = Kind::largest(&inside);
                 inside
             } else {
-                let kind = Kind::of(tree.name(id));
+                let kind = if node.is_file() { Kind::of(tree.name(id)) } else { Kind::Other };
                 kinds[id as usize] = kind;
                 let mut inside = [0; Kind::ALL.len()];
                 inside[kind as usize] = node.allocated;
@@ -143,7 +143,7 @@ pub fn totals_by_extension(tree: &Tree, folder: NodeId, metric: Metric) -> Vec<K
     let mut totals: HashMap<String, (u64, u32)> = HashMap::new();
     for id in tree.descendants(folder) {
         let node = tree.node(id);
-        if !node.is_dir() {
+        if node.is_file() {
             let total = totals.entry(extension(tree.name(id))).or_default();
             total.0 += node.weight(metric);
             total.1 += 1;

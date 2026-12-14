@@ -13,7 +13,7 @@ use eframe::egui::{Theme, UiBuilder, pos2};
 use egui_kittest::Harness;
 use egui_kittest::kittest::Queryable;
 
-use crate::drives::Drive;
+use crate::hidden;
 use crate::results::Results;
 use crate::settings::Settings;
 use crate::theme;
@@ -59,16 +59,26 @@ fn tree() -> Tree {
     put("Music", &["track_#.flac", "track_#.mp3"], 210, 11.0);
     put("Documents/Scans", &["scan_#.pdf"], 70, 2.1);
     let files: Vec<_> = files.iter().map(|(path, size)| (path.as_str(), *size)).collect();
-    Tree::from_files(PathBuf::from(r"D:\"), &files)
+    let mut tree = Tree::from_files(PathBuf::from(r"C:\"), &files);
+    let apps = [
+        ("Photo editor", 1.9),
+        ("Notes", 0.8),
+        ("Music player", 0.6),
+        ("Calculator", 0.2),
+        ("Weather", 0.3),
+        ("Video calls", 1.1),
+    ];
+    let apps = apps.map(|(name, gb)| (name.to_owned(), (gb * GB) as u64)).to_vec();
+    tree.add_hidden(&hidden::divide((36.0 * GB) as u64, apps, (1.6 * GB) as u64).unwrap());
+    tree
 }
 
 fn results(theme: Theme) -> Harness<'static, Results> {
-    let scan = Scan { tree: tree(), elapsed: Duration::from_millis(340), unreadable: Vec::new() };
-    let drive = Drive {
-        path: PathBuf::from(r"D:\"),
-        label: "Data".to_owned(),
-        total: 1_000_000_000_000,
-        free: 520_000_000_000,
+    let scan = Scan {
+        tree: tree(),
+        elapsed: Duration::from_millis(340),
+        unreadable: Vec::new(),
+        folder_lists: 0,
     };
     let mut harness = Harness::builder()
         .with_size([1280.0, 780.0])
@@ -84,7 +94,7 @@ fn results(theme: Theme) -> Harness<'static, Results> {
                     results.show(ui, &Settings::default());
                 });
             },
-            Results::new(scan, Some(drive)),
+            Results::new(scan),
         );
     theme::install(&harness.ctx);
     harness.run_steps(4);

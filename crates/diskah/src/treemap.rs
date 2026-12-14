@@ -10,6 +10,7 @@ use eframe::egui::{
     vec2,
 };
 
+use crate::hidden;
 use crate::theme::{self, Palette};
 
 /// Files to stand out while the rest fades.
@@ -21,6 +22,9 @@ pub enum Highlight {
 
 impl Highlight {
     fn matches(&self, tree: &Tree, tile: &Tile) -> bool {
+        if tree.node(tile.node).is_hidden() {
+            return false;
+        }
         match self {
             Highlight::Kind(kind) => tile.kind == *kind,
             Highlight::Extension(wanted) => {
@@ -154,13 +158,18 @@ fn draw(painter: &Painter, palette: &Palette, scene: &Scene<'_>, tile: &Tile) {
 
     let mut fill = palette.kind(tile.kind);
     let faded = scene.highlight.is_some_and(|wanted| !wanted.matches(scene.tree, tile));
-    if faded {
-        fill = fill.lerp_to_gamma(palette.surface, 0.82);
-    } else if tile.content != Content::Item {
-        // Set apart from single files.
-        fill = fill.lerp_to_gamma(palette.surface, 0.5);
+    if scene.tree.node(tile.node).is_hidden() {
+        theme::fill_hidden(painter, palette, rect, rounding, faded);
+        fill = palette.surface;
+    } else {
+        if faded {
+            fill = fill.lerp_to_gamma(palette.surface, 0.82);
+        } else if tile.content != Content::Item {
+            // Set apart from single files.
+            fill = fill.lerp_to_gamma(palette.surface, 0.5);
+        }
+        painter.rect_filled(rect, rounding, fill);
     }
-    painter.rect_filled(rect, rounding, fill);
 
     let space = rect.shrink2(vec2(5.0, 3.0));
     if !faded && space.width() >= 34.0 && space.height() >= 13.0 {
@@ -230,7 +239,7 @@ fn describe(ui: &mut Ui, scene: &Scene<'_>, tile: &Tile) {
     let total = tree.node(scene.folder).weight(scene.metric).max(1);
     let mut facts =
         format!("{}  ·  {:.1}%", format_size(weight), weight as f64 / total as f64 * 100.0);
-    if tile.content == Content::Item {
+    if tile.content == Content::Item && !node.is_hidden() {
         if node.is_dir() {
             facts += &format!("  ·  {} files", format_count(node.files.into()));
         } else if node.modified > 0 {
@@ -238,7 +247,9 @@ fn describe(ui: &mut Ui, scene: &Scene<'_>, tile: &Tile) {
         }
     }
     ui.label(facts);
-    if let Some(folder) = folder {
+    if node.is_hidden() {
+        ui.label(egui::RichText::new(hidden::explain(tree, tile.node)).small().weak());
+    } else if let Some(folder) = folder {
         ui.add(egui::Label::new(egui::RichText::new(folder.display().to_string()).small().weak()));
     }
 }

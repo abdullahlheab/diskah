@@ -13,7 +13,7 @@ use egui_extras::{Column, TableBuilder};
 
 use crate::app::top_bar;
 use crate::delete::{self, Method, Owner};
-use crate::drives::Drive;
+use crate::hidden;
 use crate::home::usage_bar;
 use crate::settings::{Deleting, Settings};
 use crate::shell;
@@ -69,7 +69,6 @@ struct Running {
 pub struct Results {
     scan: Scan,
     kinds: Kinds,
-    drive: Option<Drive>,
     /// Counts changes to the tree, to know when cached lists are outdated.
     revision: u32,
     folder: NodeId,
@@ -95,11 +94,10 @@ type ListKey = (u32, NodeId, Metric, bool);
 
 impl Results {
     /// Takes a moment for big scans, so not for the UI thread.
-    pub fn new(scan: Scan, drive: Option<Drive>) -> Self {
+    pub fn new(scan: Scan) -> Self {
         Self {
             kinds: Kinds::new(&scan.tree),
             scan,
-            drive,
             revision: 0,
             folder: ROOT,
             selected: None,
@@ -369,14 +367,18 @@ impl Results {
                     self.scan.elapsed.as_secs_f32()
                 );
                 ui.label(RichText::new(summary).small().color(palette.ink_soft));
-                self.hidden_space(ui);
+                self.unreadable_folders(ui);
                 ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                     if let Some((text, is_error)) = &self.notice {
                         let color = if *is_error { palette.danger } else { palette.ink };
                         ui.add(Label::new(RichText::new(text).color(color)).truncate());
                     } else if let Some(id) = self.selected {
-                        let path = self.scan.tree.path(id).display().to_string();
-                        ui.add(Label::new(RichText::new(path).color(palette.ink_soft)).truncate());
+                        let tree = &self.scan.tree;
+                        let text = match tree.node(id).is_hidden() {
+                            true => hidden::explain(tree, id).to_owned(),
+                            false => tree.path(id).display().to_string(),
+                        };
+                        ui.add(Label::new(RichText::new(text).color(palette.ink_soft)).truncate());
                     }
                 });
             });
@@ -384,7 +386,7 @@ impl Results {
     }
 
     /// Says what the scan could not see, so totals are not mistaken for all.
-    fn hidden_space(&self, ui: &mut Ui) {
+    fn unreadable_folders(&self, ui: &mut Ui) {
         let unreadable = self.scan.unreadable.len();
         if unreadable == 0 {
             return;
@@ -396,15 +398,15 @@ impl Results {
         let label = ui.add(Label::new(RichText::new(folders).small()).sense(Sense::hover()));
         label.on_hover_ui(|ui| {
             ui.set_max_width(380.0);
-            if let Some(drive) = &self.drive {
-                let seen = self.scan.tree.node(ROOT).allocated;
-                let missing = drive.used().saturating_sub(seen);
-                ui.label(format!(
-                    "{} in use on this drive is not shown here. It is in these folders, or used \
-                     by Windows itself for things like restore points.",
-                    format_size(missing)
-                ));
-            }
+            let tree = &self.scan.tree;
+            let hidden = tree.children(ROOT).find(|&id| tree.node(id).is_hidden());
+            ui.label(match hidden {
+                Some(id) => {
+                    let name = tree.name(id).to_string_lossy();
+                    format!("What is in them counts towards “{name}”.")
+                }
+                None => "What is in them is missing from the totals.".to_owned(),
+            });
             ui.label("Running diskah as administrator may show more.");
             ui.add_space(4.0);
             for &id in self.scan.unreadable.iter().take(8) {
@@ -475,7 +477,9 @@ impl Results {
                     actions.push(Action::Enter(id));
                 }
                 response.context_menu(|ui| self.menu(ui, settings, id, actions));
-                if self.tab == Tab::LargestFiles {
+                if tree.node(id).is_hidden() {
+                    response.on_hover_text(hidden::explain(tree, id));
+                } else if self.tab == Tab::LargestFiles {
                     response.on_hover_text(tree.path(id).display().to_string());
                 }
             });
@@ -583,6 +587,8 @@ impl Results {
         let node = self.scan.tree.node(id);
         if id == ROOT {
             Some("This is the folder being shown.")
+        } else if node.is_hidden() {
+            Some("This is not a file or folder.")
         } else if node.flags.contains(Flags::LINK) {
             Some("This is a link to somewhere else.")
         } else {
@@ -602,6 +608,11 @@ impl Results {
             item(ui, "Look inside", Action::Enter(id));
         } else if !node.is_dir() && node.parent != self.folder {
             item(ui, "Go to its folder", Action::Enter(id));
+        }
+        if node.is_hidden() {
+            ui.set_max_width(260.0);
+            ui.label(RichText::new(hidden::explain(&self.scan.tree, id)).small().weak());
+            return;
         }
         item(ui, "Open", Action::Open(id));
         item(ui, "Show in Explorer", Action::Reveal(id));
@@ -728,7 +739,11 @@ fn share_cell(ui: &mut Ui, weight: u64, total: u64) {
 fn name_cell(ui: &mut Ui, tree: &Tree, id: NodeId) {
     let node = tree.node(id);
     let name = tree.name(id);
-    if node.is_dir() {
+    if node.is_hidden() {
+        let (rect, _) = ui.allocate_exact_size(vec2(14.0, 14.0), Sense::hover());
+        let mark = Rect::from_center_size(rect.center(), vec2(12.0, 12.0));
+        theme::fill_hidden(ui.painter(), theme::palette(ui), mark, 2.0, false);
+    } else if node.is_dir() {
         folder_icon(ui);
     } else {
         swatch(ui, Kind::of(name));
@@ -767,6 +782,7 @@ mod tests {
     use super::*;
     use std::time::Duration;
 
+    use diskah_core::{Hidden, HiddenSpace};
     use eframe::egui::PointerButton;
     use egui_kittest::Harness;
     use egui_kittest::kittest::Queryable;
@@ -777,9 +793,10 @@ mod tests {
     }
 
     fn harness(tree: Tree, deleting: Deleting) -> Harness<'static, State> {
-        let scan = Scan { tree, elapsed: Duration::from_secs(1), unreadable: Vec::new() };
+        let scan =
+            Scan { tree, elapsed: Duration::from_secs(1), unreadable: Vec::new(), folder_lists: 0 };
         let state = State {
-            results: Results::new(scan, None),
+            results: Results::new(scan),
             settings: Settings { deleting, ..Settings::default() },
         };
         let mut harness = Harness::builder().with_size([1100.0, 700.0]).build_ui_state(
@@ -828,6 +845,53 @@ mod tests {
         harness.get_by_label("Largest files").click();
         harness.run_steps(3);
         assert_eq!(names(&harness), ["a.mp4", "backup.zip", "b.mp4", "notes"]);
+    }
+
+    fn sample_with_hidden_space() -> Tree {
+        let part =
+            |name: &str, size| Hidden { name: name.to_owned(), space: HiddenSpace::Bytes(size) };
+        let mut tree = sample();
+        tree.add_hidden(&Hidden {
+            name: "Hidden".to_owned(),
+            space: HiddenSpace::Parts(vec![part("Apps.zip", 500), part("Index", 200)]),
+        });
+        tree
+    }
+
+    #[test]
+    fn hidden_space_is_listed_by_size_but_not_as_files() {
+        let mut harness = harness(sample_with_hidden_space(), Deleting::Off);
+        assert_eq!(names(&harness), ["movies", "Hidden", "backup.zip", "notes"]);
+
+        harness.key_press(Key::ArrowDown);
+        harness.key_press(Key::ArrowDown);
+        harness.run_steps(2);
+        harness.key_press(Key::Enter);
+        harness.run_steps(2);
+        assert_eq!(names(&harness), ["Apps.zip", "Index"]);
+
+        harness.get_by_label("Largest files").click();
+        harness.key_press(Key::Backspace);
+        harness.run_steps(3);
+        assert_eq!(names(&harness), ["a.mp4", "backup.zip", "b.mp4", "notes"]);
+    }
+
+    #[test]
+    fn hidden_space_cannot_be_opened_or_deleted() {
+        let mut harness = harness(sample_with_hidden_space(), Deleting::RecycleBinAndPermanent);
+        open_menu(&mut harness, "Hidden");
+        assert!(harness.query_by_label("Look inside").is_some());
+        for action in ["Open", "Show in Explorer", "Copy path", "Move to Recycle Bin…"] {
+            assert!(harness.query_by_label(action).is_none(), "{action}");
+        }
+        harness.key_press(Key::Escape);
+        harness.run_steps(3);
+        assert!(harness.state().results.selected.is_some());
+        for modifiers in [Modifiers::NONE, Modifiers::SHIFT] {
+            harness.key_press_modifiers(modifiers, Key::Delete);
+            harness.run_steps(3);
+            assert!(harness.state().results.question.is_none());
+        }
     }
 
     fn open_menu(harness: &mut Harness<'_, State>, name: &str) {

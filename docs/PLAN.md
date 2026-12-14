@@ -6,6 +6,7 @@
 - [x] Real space on the drive: compression, hard links, links, online-only files, long paths
 - [x] Treemap with nested folders, merged small files and highlighting by kind or type
 - [x] Contents, largest files and file types
+- [x] Hidden space as its own block, so totals match what Windows says is used
 - [x] Recycle Bin and optional permanent deletion
 - [x] Light and dark
 - [ ] First release with a ready-made `diskah.exe`
@@ -17,7 +18,7 @@ instead of walking through folders is how WizTree scans a drive in seconds.
 
 - [ ] Read the master file table when running as administrator
 - [ ] "Restart as administrator" button, with the current scanner as the fallback
-- [ ] See into protected folders, which closes most of the gap to what Explorer shows as used
+- [ ] See into protected folders, and tell restore points apart from the rest of the hidden space
 - [ ] Correct the outdated sizes Windows lists for some files
 
 ## Later

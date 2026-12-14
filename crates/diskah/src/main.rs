@@ -7,6 +7,7 @@ compile_error!("the diskah app is Windows-only for now; diskah-core builds every
 mod app;
 mod delete;
 mod drives;
+mod hidden;
 mod home;
 mod results;
 #[cfg(test)]

@@ -3,7 +3,7 @@
 use std::fs;
 use std::path::Path;
 
-use diskah_core::{Flags, NodeId, Progress, ROOT, Scan, ScanError, Tree, scan};
+use diskah_core::{Flags, NodeId, Progress, ROOT, Scan, ScanError, Tree, measure, scan};
 
 fn scan_ok(path: &Path) -> Scan {
     scan(path, &Progress::default()).expect("scan failed")
@@ -45,7 +45,29 @@ fn folders_with_many_entries_are_read_completely() {
     for i in 0..2_000 {
         fs::write(dir.path().join(format!("a file with a fairly long name {i:05}")), [0]).unwrap();
     }
-    assert_eq!(scan_ok(dir.path()).tree.children(ROOT).count(), 2_000);
+    let scan = scan_ok(dir.path());
+    assert_eq!(scan.tree.children(ROOT).count(), 2_000);
+    // Only Windows tells, and only once a list outgrows the folder's record.
+    assert_eq!(scan.folder_lists > 0, cfg!(windows));
+}
+
+#[test]
+fn several_folders_are_measured_together() {
+    let dir = tempfile::tempdir().unwrap();
+    let folders = ["a", "b", "missing"].map(|name| dir.path().join(name));
+    fs::create_dir_all(folders[0].join("sub")).unwrap();
+    fs::create_dir(&folders[1]).unwrap();
+    fs::write(folders[0].join("sub/shared"), vec![1; 200_000]).unwrap();
+    fs::hard_link(folders[0].join("sub/shared"), folders[1].join("shared")).unwrap();
+    fs::write(folders[1].join("own"), vec![1; 100_000]).unwrap();
+
+    let progress = Progress::default();
+    let sizes = measure(&folders, &progress).unwrap();
+    assert_eq!(sizes.len(), 3);
+    let total: u64 = sizes.iter().sum();
+    assert!((300_000..400_000).contains(&total), "{sizes:?}");
+    assert_eq!(sizes[2], 0);
+    assert!(measure(&[], &progress).unwrap().is_empty());
 }
 
 #[test]

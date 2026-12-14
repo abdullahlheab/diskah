@@ -5,12 +5,12 @@ use std::time::Duration;
 use diskah_core::{Progress, ScanError, format_count, format_size, scan};
 use eframe::egui::{self, Align, Layout, RichText, Ui};
 
-use crate::drives;
 use crate::home::{self, Home, usage_bar};
 use crate::results::{self, Results};
 use crate::settings::{self, Settings};
 use crate::task::Task;
 use crate::theme;
+use crate::{drives, hidden};
 
 pub struct App {
     settings: Settings,
@@ -38,8 +38,11 @@ impl Scanning {
         let task = Task::spawn(ctx, {
             let (folder, progress) = (folder.clone(), progress.clone());
             move || {
-                let scan = scan(&folder, &progress)?;
-                Ok(Box::new(Results::new(scan, drives::at(&folder))))
+                let mut scan = scan(&folder, &progress)?;
+                if let Some(drive) = drives::at(&folder) {
+                    hidden::add(&mut scan, &drive, &progress)?;
+                }
+                Ok(Box::new(Results::new(scan)))
             }
         });
         let expected = drives::at(&folder).map(|drive| drive.used());

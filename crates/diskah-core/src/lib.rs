@@ -13,5 +13,5 @@ pub mod treemap;
 
 pub use format::{format_count, format_date, format_size};
 pub use kind::{Kind, KindTotal, Kinds, extension, totals_by_extension};
-pub use scan::{Progress, Scan, ScanError, scan};
-pub use tree::{Flags, Metric, Node, NodeId, ROOT, Tree};
+pub use scan::{Progress, Scan, ScanError, measure, scan};
+pub use tree::{Flags, Hidden, HiddenSpace, Metric, Node, NodeId, ROOT, Tree};

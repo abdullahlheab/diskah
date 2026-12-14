@@ -35,6 +35,9 @@ impl Flags {
     /// Cloud file whose contents are not stored on this PC.
     pub const ONLINE_ONLY: Flags = Flags(1 << 4);
     pub(crate) const REMOVED: Flags = Flags(1 << 5);
+    /// Stands for used space that is no file or folder anyone could open. Its
+    /// path leads nowhere. See [`Tree::add_hidden`].
+    pub const HIDDEN: Flags = Flags(1 << 6);
 
     pub const fn contains(self, other: Flags) -> bool {
         self.0 & other.0 == other.0
@@ -42,6 +45,10 @@ impl Flags {
 
     pub(crate) fn insert(&mut self, other: Flags) {
         self.0 |= other.0;
+    }
+
+    pub(crate) fn is_file(self) -> bool {
+        self.0 & (Self::DIR.0 | Self::HIDDEN.0) == 0
     }
 }
 
@@ -67,6 +74,14 @@ impl Node {
         self.flags.contains(Flags::DIR)
     }
 
+    pub fn is_hidden(&self) -> bool {
+        self.flags.contains(Flags::HIDDEN)
+    }
+
+    pub fn is_file(&self) -> bool {
+        self.flags.is_file()
+    }
+
     pub fn weight(&self, metric: Metric) -> u64 {
         match metric {
             Metric::OnDisk => self.allocated,
@@ -79,6 +94,8 @@ impl Node {
 #[derive(Default)]
 pub(crate) struct Listing {
     pub entries: Vec<Entry>,
+    /// Space the folder's own list of contents takes. Zero if unknown.
+    pub own_size: u64,
     /// Names of all entries back to back, as `OsStr` encoded bytes.
     names: Vec<u8>,
 }
@@ -117,6 +134,19 @@ impl Listing {
     }
 }
 
+/// Used space that cannot be seen as files, for [`Tree::add_hidden`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Hidden {
+    pub name: String,
+    pub space: HiddenSpace,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum HiddenSpace {
+    Bytes(u64),
+    Parts(Vec<Hidden>),
+}
+
 /// A scanned folder and everything below it.
 ///
 /// Nodes live in one flat array. A folder's children are contiguous and always
@@ -126,6 +156,8 @@ pub struct Tree {
     root_path: PathBuf,
     nodes: Vec<Node>,
     names: Vec<u8>,
+    /// One more child of the root, added after all others.
+    hidden: Option<NodeId>,
 }
 
 impl Tree {
@@ -142,7 +174,7 @@ impl Tree {
             name_len: 0,
             flags: Flags::DIR,
         };
-        Self { root_path, nodes: vec![root], names: Vec::new() }
+        Self { root_path, nodes: vec![root], names: Vec::new(), hidden: None }
     }
 
     /// Adds a folder's contents and returns the id of the first child.
@@ -158,7 +190,7 @@ impl Tree {
                 parent,
                 first_child: 0,
                 child_count: 0,
-                files: u32::from(!entry.flags.contains(Flags::DIR)),
+                files: u32::from(entry.flags.is_file()),
                 modified: entry.modified,
                 name_start,
                 name_len: entry.name_len,
@@ -200,7 +232,11 @@ impl Tree {
 
     /// Adds every node's size to its parent's.
     pub(crate) fn add_up(&mut self) {
-        for i in (1..self.nodes.len()).rev() {
+        self.add_up_from(1);
+    }
+
+    fn add_up_from(&mut self, first: usize) {
+        for i in (first..self.nodes.len()).rev() {
             let (size, allocated, files, parent) = {
                 let node = &self.nodes[i];
                 (node.size, node.allocated, node.files, node.parent)
@@ -210,6 +246,48 @@ impl Tree {
             parent.allocated += allocated;
             parent.files += files;
         }
+    }
+
+    /// Adds an item to the top folder for used space that the scan could not
+    /// see, so that the totals cover it. It counts no files.
+    ///
+    /// # Panics
+    /// If called twice.
+    pub fn add_hidden(&mut self, hidden: &Hidden) {
+        assert!(self.hidden.is_none(), "hidden space was already added");
+        // `append` would make it the root's only child.
+        let Node { first_child, child_count, .. } = *self.node(ROOT);
+        let id = self.append_hidden(ROOT, std::slice::from_ref(hidden));
+        let root = &mut self.nodes[ROOT as usize];
+        (root.first_child, root.child_count) = (first_child, child_count);
+        self.hidden = Some(id);
+        self.add_up_from(id as usize);
+    }
+
+    fn append_hidden(&mut self, parent: NodeId, items: &[Hidden]) -> NodeId {
+        let mut listing = Listing::default();
+        for item in items {
+            let (bytes, flags) = match item.space {
+                HiddenSpace::Bytes(bytes) => (bytes, Flags::HIDDEN),
+                HiddenSpace::Parts(_) => (0, Flags(Flags::HIDDEN.0 | Flags::DIR.0)),
+            };
+            let entry = Entry {
+                name_len: 0,
+                size: bytes,
+                allocated: bytes,
+                modified: 0,
+                file_id: 0,
+                flags,
+            };
+            listing.push(item.name.as_ref(), entry);
+        }
+        let first = self.append(parent, &listing);
+        for (id, item) in (first..).zip(items) {
+            if let HiddenSpace::Parts(parts) = &item.space {
+                self.append_hidden(id, parts);
+            }
+        }
+        first
     }
 
     pub fn root_path(&self) -> &Path {
@@ -241,6 +319,17 @@ impl Tree {
         unsafe { OsStr::from_encoded_bytes_unchecked(bytes) }
     }
 
+    /// The file or folder at `path`, ignoring upper and lower case.
+    pub fn find(&self, path: &Path) -> Option<NodeId> {
+        let below = path.strip_prefix(&self.root_path).ok()?;
+        below.components().try_fold(ROOT, |folder, name| {
+            self.children(folder).find(|&id| {
+                !self.node(id).is_hidden() && self.name(id).eq_ignore_ascii_case(name.as_os_str())
+            })
+        })
+    }
+
+    /// Meaningless for [hidden](Flags::HIDDEN) items.
     pub fn path(&self, id: NodeId) -> PathBuf {
         let mut chain: Vec<NodeId> = self.ancestors(id).filter(|&id| id != ROOT).collect();
         chain.reverse();
@@ -257,6 +346,7 @@ impl Tree {
     pub fn children(&self, id: NodeId) -> impl Iterator<Item = NodeId> + '_ {
         let node = self.node(id);
         (node.first_child..node.first_child + node.child_count)
+            .chain(self.hidden.filter(|_| id == ROOT))
             .filter(|&id| !self.node(id).flags.contains(Flags::REMOVED))
     }
 
@@ -281,7 +371,7 @@ impl Tree {
         for id in self.descendants(id) {
             let node = self.node(id);
             let weight = node.weight(metric);
-            if node.is_dir() || weight == 0 {
+            if !node.is_file() || weight == 0 {
                 continue;
             }
             top.push(Reverse((weight, Reverse(id))));
@@ -404,6 +494,48 @@ pub(crate) mod tests {
             tree.largest_files(ROOT, Metric::Logical, 3).iter().map(|&id| tree.name(id)).collect();
         assert_eq!(names, ["c", "b", "d"]);
         assert_eq!(tree.largest_files(ROOT, Metric::Logical, 99).len(), 4);
+    }
+
+    #[test]
+    fn hidden_space_counts_towards_the_total_but_not_as_files() {
+        let mut tree = sample(&[("a", 1), ("x/b", 10)]);
+        let bytes =
+            |name: &str, bytes| Hidden { name: name.to_owned(), space: HiddenSpace::Bytes(bytes) };
+        tree.add_hidden(&Hidden {
+            name: "hidden".to_owned(),
+            space: HiddenSpace::Parts(vec![
+                bytes("index", 100),
+                Hidden {
+                    name: "apps".to_owned(),
+                    space: HiddenSpace::Parts(vec![bytes("one.mp4", 1000), bytes("two", 2000)]),
+                },
+            ]),
+        });
+        let names: Vec<_> = tree.children(ROOT).map(|id| tree.name(id)).collect();
+        assert_eq!(names, ["a", "x", "hidden"]);
+        assert_eq!((tree.node(ROOT).size, tree.node(ROOT).allocated), (3111, 3111));
+        assert_eq!(tree.node(ROOT).files, 2);
+        let apps = find(&tree, "hidden/apps");
+        assert_eq!((tree.node(apps).allocated, tree.node(apps).files), (3000, 0));
+        assert!(tree.node(apps).is_hidden() && tree.node(apps).is_dir());
+        assert_eq!(tree.children(apps).count(), 2);
+
+        let largest = tree.largest_files(ROOT, Metric::OnDisk, 99);
+        assert_eq!(largest.len(), 2, "hidden space is not a file");
+        assert_eq!(tree.find(&Path::new("root").join("hidden")), None);
+
+        tree.remove(find(&tree, "x"));
+        assert_eq!(tree.node(ROOT).allocated, 3101);
+    }
+
+    #[test]
+    fn items_are_found_by_path() {
+        let tree = sample(&[("a", 1), ("x/Y/b", 10)]);
+        let root = Path::new("root");
+        assert_eq!(tree.find(root), Some(ROOT));
+        assert_eq!(tree.find(&root.join("X").join("y")), Some(find(&tree, "x/Y")));
+        assert_eq!(tree.find(&root.join("x").join("missing")), None);
+        assert_eq!(tree.find(Path::new("elsewhere")), None);
     }
 
     #[test]

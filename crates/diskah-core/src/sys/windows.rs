@@ -15,8 +15,8 @@ use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS,
     FILE_ATTRIBUTE_RECALL_ON_OPEN, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS,
     FILE_ID_BOTH_DIR_INFO, FILE_LIST_DIRECTORY, FILE_SHARE_DELETE, FILE_SHARE_READ,
-    FILE_SHARE_WRITE, FileIdBothDirectoryInfo, GetFileInformationByHandleEx, GetVolumeInformationW,
-    GetVolumePathNameW, OPEN_EXISTING,
+    FILE_SHARE_WRITE, FILE_STANDARD_INFO, FileIdBothDirectoryInfo, FileStandardInfo,
+    GetFileInformationByHandleEx, GetVolumeInformationW, GetVolumePathNameW, OPEN_EXISTING,
 };
 
 use crate::tree::{Entry, Flags, Listing};
@@ -119,6 +119,7 @@ thread_local! {
 
 pub(crate) fn list(folder: &Folder, volume: &Volume, out: &mut Listing) -> io::Result<()> {
     let handle = open(folder)?;
+    out.own_size = allocated(&handle);
     BUFFER.with_borrow_mut(|buffer| {
         let mut first = true;
         loop {
@@ -154,6 +155,22 @@ pub(crate) fn list(folder: &Folder, volume: &Volume, out: &mut Listing) -> io::R
             unsafe { read_records(buffer, volume, out) };
         }
     })
+}
+
+/// Space taken by an open file or by a folder's own list of contents.
+fn allocated(handle: &OwnedHandle) -> u64 {
+    let mut info = FILE_STANDARD_INFO::default();
+    // SAFETY: the handle is open and `info` is writable for its size. If the
+    // call fails, `info` stays zero.
+    unsafe {
+        GetFileInformationByHandleEx(
+            handle.as_raw_handle(),
+            FileStandardInfo,
+            (&raw mut info).cast(),
+            size_of_val(&info) as u32,
+        );
+    }
+    info.AllocationSize.max(0) as u64
 }
 
 fn open(folder: &Folder) -> io::Result<OwnedHandle> {
