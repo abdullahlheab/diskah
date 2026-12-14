@@ -7,6 +7,7 @@
 - [x] Treemap with nested folders, merged small files and highlighting by kind or type
 - [x] Contents, largest files and file types
 - [x] Hidden space as its own block, so totals match what Windows says is used
+- [x] All drives scanned at the same time on start
 - [x] Recycle Bin and optional permanent deletion
 - [x] Light and dark
 - [ ] First release with a ready-made `diskah.exe`

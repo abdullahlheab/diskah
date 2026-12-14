@@ -10,6 +10,7 @@ mod drives;
 mod hidden;
 mod home;
 mod results;
+mod scans;
 #[cfg(test)]
 mod screenshots;
 mod settings;
@@ -19,11 +20,13 @@ mod theme;
 mod treemap;
 
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use eframe::egui;
 
 fn main() -> eframe::Result {
     let folder = std::env::args_os().nth(1).map(PathBuf::from);
+    let drives = Arc::new(drives::list);
     let icon = eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon.png"));
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
@@ -36,6 +39,6 @@ fn main() -> eframe::Result {
     eframe::run_native(
         "diskah",
         options,
-        Box::new(|cc| Ok(Box::new(app::App::new(&cc.egui_ctx, cc.storage, folder)))),
+        Box::new(|cc| Ok(Box::new(app::App::new(&cc.egui_ctx, cc.storage, drives, folder)))),
     )
 }

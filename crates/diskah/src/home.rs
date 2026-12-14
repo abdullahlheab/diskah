@@ -1,24 +1,30 @@
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
 
-use diskah_core::format_size;
+use diskah_core::{format_count, format_size};
 use eframe::egui::{
     self, Align, CornerRadius, Layout, RichText, Role, ScrollArea, Sense, Stroke, StrokeKind, Ui,
     UiBuilder, WidgetInfo,
 };
 
 use crate::app::top_bar;
-use crate::drives::{self, Drive};
+use crate::drives::Drive;
+use crate::scans::{Scans, State};
 use crate::settings::Settings;
 use crate::task::Task;
 use crate::theme;
 
 pub enum Action {
-    Scan(PathBuf),
+    Open(PathBuf),
     OpenSettings,
 }
 
-/// The start screen: pick a drive or folder.
+pub type ListDrives = Arc<dyn Fn() -> Vec<Drive> + Send + Sync>;
+
+/// The start screen: pick a drive or folder. Scans the drives meanwhile.
 pub struct Home {
+    list_drives: ListDrives,
     drives: Vec<Drive>,
     loading: Option<Task<Vec<Drive>>>,
     picking: Option<Task<Option<PathBuf>>>,
@@ -26,31 +32,41 @@ pub struct Home {
 }
 
 impl Home {
-    pub fn new(ctx: &egui::Context, error: Option<String>) -> Self {
-        Self {
-            drives: Vec::new(),
-            loading: Some(Task::spawn(ctx, drives::list)),
-            picking: None,
-            error,
-        }
+    pub fn new(list_drives: ListDrives) -> Self {
+        Self { list_drives, drives: Vec::new(), loading: None, picking: None, error: None }
     }
 
-    pub fn show(&mut self, ui: &mut Ui, settings: &Settings) -> Option<Action> {
+    /// To be called whenever this screen comes up.
+    pub fn enter(&mut self, ctx: &egui::Context, error: Option<String>) {
+        let list_drives = self.list_drives.clone();
+        self.loading = Some(Task::spawn(ctx, move || list_drives()));
+        self.error = error;
+    }
+
+    pub fn drive(&self, path: &Path) -> Option<&Drive> {
+        self.drives.iter().find(|drive| drive.path == path)
+    }
+
+    pub fn show(&mut self, ui: &mut Ui, settings: &Settings, scans: &mut Scans) -> Option<Action> {
         let mut action = None;
         if let Some(drives) = self.loading.as_ref().and_then(Task::poll) {
+            scans.start_drives(ui.ctx(), &drives);
             self.drives = drives;
             self.loading = None;
         }
+        if scans.any_running() {
+            ui.ctx().request_repaint_after(Duration::from_millis(100));
+        }
         if let Some(picked) = self.picking.as_ref().and_then(Task::poll) {
             self.picking = None;
-            action = picked.map(Action::Scan);
+            action = picked.map(Action::Open);
         }
         let dropped = ui.ctx().input(|input| {
             let mut paths = input.raw.dropped_files.iter().map(|file| file.path());
             paths.find(|path| path.is_dir()).map(Path::to_owned)
         });
         if let Some(folder) = dropped {
-            action = Some(Action::Scan(folder));
+            action = Some(Action::Open(folder));
         }
 
         top_bar(
@@ -67,7 +83,7 @@ impl Home {
                 ui.vertical_centered(|ui| {
                     ui.set_max_width(520.0);
                     ui.with_layout(Layout::top_down(Align::Min), |ui| {
-                        self.contents(ui, settings, &mut action);
+                        self.contents(ui, settings, scans, &mut action);
                     });
                 });
             });
@@ -75,7 +91,13 @@ impl Home {
         action
     }
 
-    fn contents(&mut self, ui: &mut Ui, settings: &Settings, action: &mut Option<Action>) {
+    fn contents(
+        &mut self,
+        ui: &mut Ui,
+        settings: &Settings,
+        scans: &Scans,
+        action: &mut Option<Action>,
+    ) {
         let palette = theme::palette(ui);
         ui.add_space(24.0);
         ui.heading("What is taking up space?");
@@ -86,15 +108,15 @@ impl Home {
             ui.colored_label(palette.danger, error);
             ui.add_space(8.0);
         }
-        if self.loading.is_some() {
+        if self.loading.is_some() && self.drives.is_empty() {
             ui.horizontal(|ui| {
                 ui.spinner();
                 ui.weak("Looking for drives…");
             });
         }
         for drive in &self.drives {
-            if drive_card(ui, drive) {
-                *action = Some(Action::Scan(drive.path.clone()));
+            if drive_card(ui, drive, scans.get(&drive.path)) {
+                *action = Some(Action::Open(drive.path.clone()));
             }
         }
 
@@ -118,15 +140,16 @@ impl Home {
                 );
                 let link = ui.add(label.truncate().sense(Sense::click()));
                 if link.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
-                    *action = Some(Action::Scan(folder.clone()));
+                    *action = Some(Action::Open(folder.clone()));
                 }
             }
         }
     }
 }
 
-/// A clickable card with a usage bar. Returns whether it was clicked.
-fn drive_card(ui: &mut Ui, drive: &Drive) -> bool {
+/// A clickable card with a usage bar and how the scan is doing. Returns whether
+/// it was clicked.
+fn drive_card(ui: &mut Ui, drive: &Drive, scan: Option<&State>) -> bool {
     let palette = theme::palette(ui);
     let letter = drive.path.display().to_string();
     let letter = letter.trim_end_matches('\\');
@@ -135,7 +158,7 @@ fn drive_card(ui: &mut Ui, drive: &Drive) -> bool {
         label => format!("{label} ({letter})"),
     };
 
-    let size = egui::vec2(ui.available_width(), 68.0);
+    let size = egui::vec2(ui.available_width(), 90.0);
     let (rect, response) = ui.allocate_exact_size(size, Sense::click());
     response.widget_info(|| WidgetInfo::labeled(Role::Button, true, &title));
     let active = response.hovered() || response.has_focus();
@@ -155,8 +178,36 @@ fn drive_card(ui: &mut Ui, drive: &Drive) -> bool {
     });
     let share = if drive.total == 0 { 0.0 } else { drive.used() as f32 / drive.total as f32 };
     usage_bar(&mut card, share, 8.0);
+    let failed = matches!(scan, Some(State::Failed(_)));
+    let color = if failed { palette.danger } else { palette.ink_soft };
+    card.add(egui::Label::new(RichText::new(describe(scan)).small().color(color)).truncate());
     ui.add_space(4.0);
     response.on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
+}
+
+fn describe(scan: Option<&State>) -> String {
+    match scan {
+        Some(State::Running(running)) => {
+            let files = format_count(running.progress.files());
+            match running.share() {
+                Some(share) => format!("Scanning… {:.0}%  ·  {files} files", share * 100.0),
+                None => format!("Scanning…  ·  {files} files"),
+            }
+        }
+        Some(State::Ready { results, since }) => {
+            format!("{} files  ·  scanned {}", format_count(results.files()), ago(since.elapsed()))
+        }
+        Some(State::Failed(error)) => format!("{error}. Click to try again."),
+        Some(State::Stopped) | None => "Click to scan".to_owned(),
+    }
+}
+
+fn ago(time: Duration) -> String {
+    match time.as_secs() / 60 {
+        0 => "just now".to_owned(),
+        minutes @ 1..60 => format!("{minutes} min ago"),
+        minutes => format!("{} h ago", minutes / 60),
+    }
 }
 
 /// A horizontal bar filled up to `share`, across the available width.

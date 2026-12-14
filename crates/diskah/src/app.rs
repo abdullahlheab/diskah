@@ -1,104 +1,109 @@
-use std::path::PathBuf;
-use std::sync::Arc;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use diskah_core::{Progress, ScanError, format_count, format_size, scan};
+use diskah_core::{format_count, format_size};
 use eframe::egui::{self, Align, Layout, RichText, Ui};
 
-use crate::home::{self, Home, usage_bar};
-use crate::results::{self, Results};
+use crate::home::{self, Home, ListDrives, usage_bar};
+use crate::scans::{Running, Scans, State};
 use crate::settings::{self, Settings};
-use crate::task::Task;
-use crate::theme;
-use crate::{drives, hidden};
+use crate::{drives, results, theme};
 
 pub struct App {
     settings: Settings,
     settings_open: bool,
-    screen: Screen,
-}
-
-enum Screen {
-    Home(Home),
-    Scanning(Scanning),
-    Results(Box<Results>),
-}
-
-struct Scanning {
-    folder: PathBuf,
-    progress: Arc<Progress>,
-    /// Known in advance only for whole drives.
-    expected: Option<u64>,
-    task: Task<Result<Box<Results>, ScanError>>,
-}
-
-impl Scanning {
-    fn start(ctx: &egui::Context, folder: PathBuf) -> Self {
-        let progress = Arc::new(Progress::default());
-        let task = Task::spawn(ctx, {
-            let (folder, progress) = (folder.clone(), progress.clone());
-            move || {
-                let mut scan = scan(&folder, &progress)?;
-                if let Some(drive) = drives::at(&folder) {
-                    hidden::add(&mut scan, &drive, &progress)?;
-                }
-                Ok(Box::new(Results::new(scan)))
-            }
-        });
-        let expected = drives::at(&folder).map(|drive| drive.used());
-        Self { folder, progress, expected, task }
-    }
+    home: Home,
+    scans: Scans,
+    /// The scan on the screen, or else it is the start screen.
+    open: Option<PathBuf>,
 }
 
 impl App {
     pub fn new(
         ctx: &egui::Context,
         storage: Option<&dyn eframe::Storage>,
+        list_drives: ListDrives,
         folder: Option<PathBuf>,
     ) -> Self {
         theme::install(ctx);
         let settings: Settings =
             storage.and_then(|s| eframe::get_value(s, eframe::APP_KEY)).unwrap_or_default();
         ctx.set_theme(settings.theme);
+        let home = Home::new(list_drives);
         let mut app =
-            Self { settings, settings_open: false, screen: Screen::Home(Home::new(ctx, None)) };
-        if let Some(folder) = folder {
-            app.scan(ctx, folder);
+            Self { settings, settings_open: false, home, scans: Scans::default(), open: None };
+        match folder {
+            Some(folder) => app.scan(ctx, folder),
+            None => app.go_home(ctx, None),
         }
         app
     }
 
-    fn scan(&mut self, ctx: &egui::Context, folder: PathBuf) {
-        self.settings.remember(&folder);
-        self.screen = Screen::Scanning(Scanning::start(ctx, folder));
+    fn go_home(&mut self, ctx: &egui::Context, error: Option<String>) {
+        self.open = None;
+        self.home.enter(ctx, error);
     }
 
-    fn pick_up_results(&mut self, ctx: &egui::Context) {
-        let Screen::Scanning(scanning) = &self.screen else { return };
-        let Some(result) = scanning.task.poll() else { return };
-        self.screen = match result {
-            Ok(results) => Screen::Results(results),
-            Err(ScanError::Cancelled) => Screen::Home(Home::new(ctx, None)),
-            Err(error) => Screen::Home(Home::new(ctx, Some(error.to_string()))),
-        };
+    /// Shows the scan of `folder` there already is, or else starts one.
+    fn open(&mut self, ctx: &egui::Context, folder: PathBuf) {
+        match self.scans.get(&folder) {
+            Some(State::Running(_) | State::Ready { .. }) => {
+                self.settings.remember(&folder);
+                self.open = Some(folder);
+            }
+            Some(State::Stopped | State::Failed(_)) | None => self.scan(ctx, folder),
+        }
+    }
+
+    fn scan(&mut self, ctx: &egui::Context, folder: PathBuf) {
+        self.settings.remember(&folder);
+        let drive = self.home.drive(&folder).cloned().or_else(|| drives::at(&folder));
+        self.scans.start(ctx, folder.clone(), drive);
+        self.open = Some(folder);
+    }
+
+    /// Goes home if the scan on the screen came to nothing.
+    fn leave_failed(&mut self, ctx: &egui::Context) {
+        let Some(folder) = &self.open else { return };
+        match self.scans.get(folder) {
+            Some(State::Running(_) | State::Ready { .. }) => {}
+            // A drive says so on its card.
+            Some(State::Failed(error)) if self.home.drive(folder).is_none() => {
+                let error = error.clone();
+                self.go_home(ctx, Some(error));
+            }
+            Some(State::Failed(_) | State::Stopped) | None => self.go_home(ctx, None),
+        }
     }
 
     fn show(&mut self, ui: &mut Ui) {
         let ctx = ui.ctx().clone();
-        self.pick_up_results(&ctx);
-        match &mut self.screen {
-            Screen::Home(home) => match home.show(ui, &self.settings) {
-                Some(home::Action::Scan(folder)) => self.scan(&ctx, folder),
+        self.scans.pick_up();
+        self.leave_failed(&ctx);
+        if let Some(folder) = self.open.clone() {
+            match self.scans.get_mut(&folder) {
+                Some(State::Running(running)) => match show_running(ui, &folder, running) {
+                    Some(Leave::KeepScanning) => self.go_home(&ctx, None),
+                    Some(Leave::Stop) => {
+                        self.scans.stop(&folder);
+                        self.go_home(&ctx, None);
+                    }
+                    None => {}
+                },
+                Some(State::Ready { results, .. }) => match results.show(ui, &self.settings) {
+                    Some(results::Exit::Home) => self.go_home(&ctx, None),
+                    Some(results::Exit::Rescan(folder)) => self.scan(&ctx, folder),
+                    Some(results::Exit::OpenSettings) => self.settings_open = true,
+                    None => {}
+                },
+                Some(State::Failed(_) | State::Stopped) | None => {}
+            }
+        } else {
+            match self.home.show(ui, &self.settings, &mut self.scans) {
+                Some(home::Action::Open(folder)) => self.open(&ctx, folder),
                 Some(home::Action::OpenSettings) => self.settings_open = true,
                 None => {}
-            },
-            Screen::Scanning(scanning) => show_scanning(ui, scanning),
-            Screen::Results(results) => match results.show(ui, &self.settings) {
-                Some(results::Exit::Home) => self.screen = Screen::Home(Home::new(&ctx, None)),
-                Some(results::Exit::Rescan(folder)) => self.scan(&ctx, folder),
-                Some(results::Exit::OpenSettings) => self.settings_open = true,
-                None => {}
-            },
+            }
         }
         if self.settings_open {
             self.settings_open = settings::dialog(&ctx, &mut self.settings);
@@ -117,26 +122,35 @@ impl eframe::App for App {
     }
 }
 
-fn show_scanning(ui: &mut Ui, scanning: &Scanning) {
+enum Leave {
+    KeepScanning,
+    Stop,
+}
+
+fn show_running(ui: &mut Ui, folder: &Path, running: &Running) -> Option<Leave> {
     const WIDTH: f32 = 460.0;
-    let progress = &scanning.progress;
+    let mut leave = None;
+    let progress = &running.progress;
     ui.ctx().request_repaint_after(Duration::from_millis(50));
+    top_bar(
+        ui,
+        |ui| {
+            if ui.button("Drives").clicked() {
+                leave = Some(Leave::KeepScanning);
+            }
+        },
+        |_| {},
+    );
     egui::CentralPanel::default().show(ui, |ui| {
         ui.add_space(ui.available_height() * 0.3);
         ui.vertical_centered(|ui| {
             ui.set_max_width(WIDTH);
             let soft = theme::palette(ui).ink_soft;
-            ui.heading(format!("Scanning {}", scanning.folder.display()));
+            ui.heading(format!("Scanning {}", folder.display()));
             ui.add_space(12.0);
 
-            let allocated = progress.allocated();
-            match scanning.expected.filter(|&expected| expected > 0) {
-                // Hard links make the running total overshoot, so stop short
-                // of claiming to be done.
-                Some(expected) => {
-                    let done = (allocated as f64 / expected as f64).min(0.99) as f32;
-                    usage_bar(ui, done, 6.0);
-                }
+            match running.share() {
+                Some(share) => usage_bar(ui, share, 6.0),
                 None => {
                     ui.spinner();
                 }
@@ -144,17 +158,18 @@ fn show_scanning(ui: &mut Ui, scanning: &Scanning) {
             ui.add_space(8.0);
             ui.label(format!(
                 "{} in {} files",
-                format_size(allocated),
+                format_size(progress.allocated()),
                 format_count(progress.files())
             ));
             let current = progress.current().display().to_string();
             ui.add(egui::Label::new(RichText::new(current).small().color(soft)).truncate());
             ui.add_space(12.0);
             if ui.button("Cancel").clicked() {
-                progress.cancel();
+                leave = Some(Leave::Stop);
             }
         });
     });
+    leave
 }
 
 /// The bar along the top: `left` from the left edge, `right` from the right.
@@ -173,6 +188,9 @@ pub fn top_bar(ui: &mut Ui, left: impl FnOnce(&mut Ui), right: impl FnOnce(&mut 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Arc;
+
+    use crate::drives::Drive;
     use egui_kittest::Harness;
     use egui_kittest::kittest::Queryable;
 
@@ -189,21 +207,133 @@ mod tests {
         panic!("nothing happened within 5 seconds");
     }
 
-    fn harness(folder: Option<PathBuf>) -> Harness<'static, App> {
+    /// Never scans the real drives: these stand in for them.
+    fn harness(drives: Vec<Drive>, folder: Option<PathBuf>) -> Harness<'static, App> {
+        let list_drives = Arc::new(move || drives.clone());
         let harness = Harness::builder().with_size([1100.0, 700.0]).build_ui_state(
             |ui, app: &mut App| app.show(ui),
-            App::new(&egui::Context::default(), None, folder),
+            App::new(&egui::Context::default(), None, list_drives, folder),
         );
         theme::install(&harness.ctx);
         harness
+    }
+
+    /// A folder with one file, posing as a drive.
+    fn drive(label: &str, file: &str) -> (tempfile::TempDir, Drive) {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(file), vec![1; 300_000]).unwrap();
+        let drive = Drive {
+            path: dir.path().to_owned(),
+            label: label.to_owned(),
+            total: 1_000_000,
+            free: 500_000,
+            serial: 1,
+            local: true,
+        };
+        (dir, drive)
+    }
+
+    fn click_card(harness: &Harness<'_, App>, drive: &Drive) {
+        let title = format!("{} ({})", drive.label, drive.path.display());
+        harness.get_by_role_and_label(egui::Role::Button, &title).click();
+    }
+
+    fn is_ready(app: &App, drive: &Drive) -> bool {
+        matches!(app.scans.get(&drive.path), Some(State::Ready { .. }))
+    }
+
+    /// What tells one scan of a drive from another.
+    fn scanned_at(app: &App, drive: &Drive) -> std::time::Instant {
+        match app.scans.get(&drive.path) {
+            Some(State::Ready { since, .. }) => *since,
+            _ => panic!("not ready"),
+        }
+    }
+
+    #[test]
+    fn all_drives_are_scanned_at_once_and_stay_ready() {
+        let (_a, first) = drive("First", "one.mp4");
+        let (_b, second) = drive("Second", "two.mp4");
+        let mut harness = harness(vec![first.clone(), second.clone()], None);
+        wait(&mut harness, |app| is_ready(app, &first) && is_ready(app, &second));
+        assert_eq!(harness.state().open, None);
+        assert_eq!(harness.state().settings.recent, [] as [PathBuf; 0]);
+        assert_eq!(harness.query_all_by_label_contains("scanned just now").count(), 2);
+
+        let before = scanned_at(harness.state(), &first);
+        for _ in 0..2 {
+            click_card(&harness, &first);
+            harness.run_steps(3);
+            assert!(harness.query_by_label_contains("one.mp4").is_some());
+            harness.get_by_label("Drives").click();
+            harness.run_steps(3);
+        }
+        wait(&mut harness, |app| app.open.is_none());
+        assert_eq!(scanned_at(harness.state(), &first), before);
+
+        click_card(&harness, &first);
+        harness.run_steps(3);
+        harness.get_by_label("Rescan").click();
+        harness.run_steps(1);
+        wait(&mut harness, |app| is_ready(app, &first));
+        assert!(scanned_at(harness.state(), &first) > before);
+    }
+
+    #[test]
+    fn network_drives_wait_for_a_click() {
+        let (_a, local) = drive("Local", "one.mp4");
+        let (_b, remote) = drive("Remote", "two.mp4");
+        let remote = Drive { local: false, ..remote };
+        let mut harness = harness(vec![local.clone(), remote.clone()], None);
+        wait(&mut harness, |app| is_ready(app, &local));
+        assert!(harness.state().scans.get(&remote.path).is_none());
+
+        click_card(&harness, &remote);
+        wait(&mut harness, |app| is_ready(app, &remote));
+        assert!(harness.query_by_label_contains("two.mp4").is_some());
+        assert!(is_ready(harness.state(), &local));
+    }
+
+    #[test]
+    fn a_stopped_drive_is_not_started_again_by_itself() {
+        let (_a, drive) = drive("Drive", "one.mp4");
+        let mut harness = harness(vec![drive.clone()], None);
+        wait(&mut harness, |app| is_ready(app, &drive));
+        harness.state_mut().scans.stop(&drive.path);
+        let ctx = harness.ctx.clone();
+        harness.state_mut().go_home(&ctx, None);
+        for _ in 0..20 {
+            harness.step();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(matches!(harness.state().scans.get(&drive.path), Some(State::Stopped)));
+
+        click_card(&harness, &drive);
+        wait(&mut harness, |app| is_ready(app, &drive));
+    }
+
+    #[test]
+    fn another_disk_with_the_same_letter_is_scanned_anew() {
+        let (_a, old) = drive("Old", "one.mp4");
+        let ctx = egui::Context::default();
+        let mut scans = Scans::default();
+        scans.start_drives(&ctx, std::slice::from_ref(&old));
+        scans.stop(&old.path);
+        scans.start_drives(&ctx, &[Drive { free: 0, ..old.clone() }]);
+        assert!(matches!(scans.get(&old.path), Some(State::Stopped)));
+        scans.start_drives(&ctx, &[Drive { serial: 2, ..old.clone() }]);
+        assert!(matches!(scans.get(&old.path), Some(State::Running(_))));
+        scans.start_drives(&ctx, &[]);
+        assert!(scans.get(&old.path).is_none());
     }
 
     #[test]
     fn scanning_a_folder_leads_to_its_results() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("video.mp4"), vec![1; 300_000]).unwrap();
-        let mut harness = harness(Some(dir.path().to_owned()));
-        wait(&mut harness, |app| matches!(app.screen, Screen::Results(_)));
+        let folder = dir.path();
+        let mut harness = harness(Vec::new(), Some(folder.to_owned()));
+        wait(&mut harness, |app| matches!(app.scans.get(folder), Some(State::Ready { .. })));
         assert!(harness.query_by_label_contains("video.mp4").is_some());
         assert_eq!(harness.state().settings.recent, [dir.path().to_owned()]);
     }
@@ -211,14 +341,14 @@ mod tests {
     #[test]
     fn a_folder_that_cannot_be_read_leads_home_with_an_explanation() {
         let dir = tempfile::tempdir().unwrap();
-        let mut harness = harness(Some(dir.path().join("missing")));
-        wait(&mut harness, |app| matches!(app.screen, Screen::Home(_)));
+        let mut harness = harness(Vec::new(), Some(dir.path().join("missing")));
+        wait(&mut harness, |app| app.open.is_none());
         assert!(harness.query_by_label_contains("cannot read").is_some());
     }
 
     #[test]
     fn settings_open_and_close() {
-        let mut harness = harness(None);
+        let mut harness = harness(Vec::new(), None);
         harness.run_steps(2);
         harness.get_by_label("Settings").click();
         harness.run_steps(3);

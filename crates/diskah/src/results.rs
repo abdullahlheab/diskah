@@ -112,6 +112,10 @@ impl Results {
         }
     }
 
+    pub fn files(&self) -> u64 {
+        self.scan.tree.node(ROOT).files.into()
+    }
+
     pub fn show(&mut self, ui: &mut Ui, settings: &Settings) -> Option<Exit> {
         self.finish_deletion();
         self.refresh_lists(settings.metric);

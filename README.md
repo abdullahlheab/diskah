@@ -12,6 +12,8 @@ colour says what kind of file it is.
 
 - **Fast.** 1.46 million files on an NVMe drive take about 10 seconds, or a little under a minute
   the first time, before Windows has the folders in memory. No administrator rights needed.
+- **All drives at once.** Every drive is scanned as soon as diskah starts, side by side, so each is
+  ready by the time you open it.
 - **Honest sizes.** Counts the space files really take on the drive: compressed and sparse files at
   their true size, hard links once, online-only OneDrive files as nothing.
 - **Nothing missing.** Space that ordinary programs cannot look into gets its own striped block, so
@@ -32,7 +34,7 @@ newer, and the Visual Studio Build Tools that the Rust installer offers to set u
 cargo install --git https://github.com/abdullahlheab/diskah diskah
 ```
 
-Then run `diskah`, or `diskah D:\some\folder` to go straight to one folder.
+Then run `diskah`, or `diskah D:\some\folder` to scan just one folder.
 
 ## Using it
 
@@ -48,6 +50,9 @@ Then run `diskah`, or `diskah D:\some\folder` to go straight to one folder.
 
 ## Good to know
 
+- A scan is kept until you close diskah or scan again, so it does not show what changed since. The
+  start screen says how old each one is.
+- Network drives are only scanned when you click them, since they can be huge and slow.
 - "Hidden by Windows" is the difference between what Windows says is used and what diskah could
   read. Microsoft Store apps and the drive's own file index are measured and listed separately. The
   rest is restore points and folders that only administrators may read, and diskah cannot tell those
