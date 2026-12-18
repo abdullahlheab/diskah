@@ -27,8 +27,9 @@ SetupIconFile=..\crates\diskah\assets\icon.ico
 WizardStyle=modern dynamic
 Compression=lzma2/max
 SolidCompression=yes
-; Closes diskah if it is open, since an open program cannot be replaced.
-CloseApplications=yes
+; An open program cannot be replaced, so this asks diskah to close, and ends it if
+; that has not worked within a few seconds.
+CloseApplications=force
 RestartApplications=no
 OutputDir=output
 OutputBaseFilename=diskah-setup
