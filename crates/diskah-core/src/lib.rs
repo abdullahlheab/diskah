@@ -1,7 +1,7 @@
 //! Scanning and layout engine behind diskah.
 //!
 //! [`scan`] walks a folder in parallel and returns a [`Tree`] with sizes
-//! already added up. [`treemap::layout`] turns any folder in that tree into
+//! already added up. [`treemap::Map`] turns any folder in that tree into
 //! rectangles. Nothing in this crate draws, deletes or modifies anything.
 
 mod format;

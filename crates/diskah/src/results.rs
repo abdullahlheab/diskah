@@ -1,6 +1,7 @@
 use std::cmp::Reverse;
 use std::path::PathBuf;
 
+use diskah_core::treemap::View;
 use diskah_core::{
     Flags, Kind, KindTotal, Kinds, Metric, NodeId, ROOT, Scan, Tree, format_count, format_size,
     totals_by_extension,
@@ -288,6 +289,14 @@ impl Results {
                 actions.push(Action::Enter(id));
             }
         }
+        for (key, factor) in [(Key::Plus, 2.0), (Key::Equals, 2.0), (Key::Minus, 0.5)] {
+            if pressed(Modifiers::NONE, key) {
+                self.treemap.zoom_by(factor);
+            }
+        }
+        if pressed(Modifiers::NONE, Key::Num0) {
+            self.treemap.show_all();
+        }
         if self.tab == Tab::FileTypes {
             return;
         }
@@ -532,7 +541,12 @@ impl Results {
             bottom: 0,
         });
         egui::CentralPanel::default().frame(frame).show(ui, |ui| {
-            self.legend(ui);
+            ui.horizontal(|ui| {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    self.zoom_buttons(ui);
+                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| self.legend(ui));
+                });
+            });
             ui.add_space(2.0);
             if self.scan.tree.node(self.folder).weight(settings.metric) == 0 {
                 ui.centered_and_justified(|ui| ui.weak("Nothing here takes up space."));
@@ -548,7 +562,7 @@ impl Results {
                 highlight: self.highlight.as_ref(),
             };
             let (response, target) = self.treemap.show(ui, &scene);
-            let Some(id) = target else { return };
+            let Some(id) = target.map(|tile| tile.node) else { return };
             if response.clicked() || response.secondary_clicked() {
                 actions.push(Action::Select(id));
                 self.scroll_to_selected = true;
@@ -560,31 +574,53 @@ impl Results {
         });
     }
 
+    /// From right to left.
+    fn zoom_buttons(&mut self, ui: &mut Ui) {
+        ui.spacing_mut().item_spacing.x = 4.0;
+        let map = &mut self.treemap;
+        let size = vec2(28.0, 0.0);
+        let button = |text| egui::Button::new(text).min_size(size);
+        let closer = ui.add_enabled(map.zoom() < View::MAX_ZOOM, button("+"));
+        if closer.on_hover_text("Zoom in. Mouse wheel or +").clicked() {
+            map.zoom_by(2.0);
+        }
+        let back = ui.add_enabled(map.zoomed_in(), button("−"));
+        if back.on_hover_text("Zoom out. Mouse wheel or −").clicked() {
+            map.zoom_by(0.5);
+        }
+        if map.zoomed_in() {
+            if ui.button("Show all").on_hover_text("0").clicked() {
+                map.show_all();
+            }
+            let decimals = usize::from(map.zoom() < 9.95);
+            ui.weak(format!("{:.decimals$}×", map.zoom()));
+        }
+    }
+
     /// Doubles as a filter: clicking a kind fades all others.
     fn legend(&mut self, ui: &mut Ui) {
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 2.0;
-            ui.spacing_mut().button_padding.x = 5.0;
-            for kind in Kind::ALL {
-                let this = Highlight::Kind(kind);
-                let active = self.highlight.as_ref() == Some(&this);
-                swatch(ui, kind);
-                let label = ui.selectable_label(active, kind.label());
-                if label.on_hover_text("Click to highlight").clicked() {
-                    self.highlight = (!active).then_some(this);
-                }
-                ui.add_space(6.0);
+        ui.spacing_mut().item_spacing.x = 2.0;
+        ui.spacing_mut().button_padding.x = 5.0;
+        ui.set_clip_rect(ui.clip_rect().intersect(ui.max_rect()));
+        for kind in Kind::ALL {
+            let this = Highlight::Kind(kind);
+            let active = self.highlight.as_ref() == Some(&this);
+            swatch(ui, kind);
+            let label = ui.selectable_label(active, kind.label());
+            if label.on_hover_text("Click to highlight").clicked() {
+                self.highlight = (!active).then_some(this);
             }
-            if let Some(Highlight::Extension(extension)) = &self.highlight {
-                let name = match extension.as_str() {
-                    "" => "files without extension".to_owned(),
-                    name => format!(".{name} files"),
-                };
-                if ui.button(format!("Showing {name}  ×")).clicked() {
-                    self.highlight = None;
-                }
+            ui.add_space(6.0);
+        }
+        if let Some(Highlight::Extension(extension)) = &self.highlight {
+            let name = match extension.as_str() {
+                "" => "files without extension".to_owned(),
+                name => format!(".{name} files"),
+            };
+            if ui.button(format!("Showing {name}  ×")).clicked() {
+                self.highlight = None;
             }
-        });
+        }
     }
 
     fn refusal(&self, id: NodeId) -> Option<&'static str> {
@@ -786,8 +822,9 @@ mod tests {
     use super::*;
     use std::time::Duration;
 
+    use diskah_core::treemap::Content;
     use diskah_core::{Hidden, HiddenSpace};
-    use eframe::egui::PointerButton;
+    use eframe::egui::{PointerButton, pos2};
     use egui_kittest::Harness;
     use egui_kittest::kittest::Queryable;
 
@@ -974,5 +1011,105 @@ mod tests {
         harness.run_steps(3);
         assert!(harness.state().results.question.is_none());
         assert!(harness.state().results.running.is_none());
+    }
+
+    /// One big file and many that are too small to be shown one by one.
+    fn sample_with_small_files() -> Tree {
+        let mut files = vec![("big.mp4".to_owned(), 4_000_000)];
+        files.extend((0..40_000).map(|i| (format!("small/{i}.zip"), 100)));
+        let files: Vec<_> = files.iter().map(|(name, size)| (name.as_str(), *size)).collect();
+        Tree::from_files(PathBuf::from(r"D:\stuff"), &files)
+    }
+
+    fn scroll(harness: &mut Harness<'_, State>, notches: f32) {
+        harness.event(egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Line,
+            delta: vec2(0.0, notches),
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Unknown,
+            modifiers: Modifiers::NONE,
+        });
+        harness.run_steps(10);
+    }
+
+    #[test]
+    fn the_wheel_zooms_in_on_small_files_and_back_out() {
+        let mut harness = harness(sample_with_small_files(), Deleting::Off);
+        let small = pos2(1000.0, 500.0);
+        harness.hover_at(small);
+        harness.run_steps(2);
+        assert!(harness.query_by_label("Show all").is_none());
+        let pointed_at = |harness: &Harness<'_, State>| {
+            let results = &harness.state().results;
+            let tile = results.treemap.target().unwrap();
+            (tile.content, results.scan.tree.name(tile.node).to_string_lossy().into_owned())
+        };
+        assert!(matches!(pointed_at(&harness).0, Content::Rest { items: 40_000, .. }));
+
+        scroll(&mut harness, 8.0);
+        assert!(harness.state().results.treemap.zoom() > 5.0);
+        let (content, name) = pointed_at(&harness);
+        assert!(content == Content::Item && name.ends_with(".zip"), "{content:?} {name}");
+        assert!(harness.query_by_label("Show all").is_some());
+
+        scroll(&mut harness, -20.0);
+        assert!(!harness.state().results.treemap.zoomed_in());
+        assert!(harness.query_by_label("Show all").is_none());
+    }
+
+    #[test]
+    fn zoom_buttons_and_keys_work_and_another_folder_starts_afresh() {
+        let mut harness = harness(sample(), Deleting::Off);
+        let zoom = |harness: &Harness<'_, State>| harness.state().results.treemap.zoom();
+        harness.get_by_label("+").click();
+        harness.run_steps(10);
+        harness.key_press(Key::Plus);
+        harness.run_steps(10);
+        assert_eq!(zoom(&harness), 4.0);
+        harness.get_by_label("−").click();
+        harness.run_steps(10);
+        assert_eq!(zoom(&harness), 2.0);
+        harness.get_by_label("Show all").click();
+        harness.run_steps(10);
+        assert_eq!(zoom(&harness), 1.0);
+
+        harness.key_press(Key::Plus);
+        harness.key_press(Key::ArrowDown);
+        harness.run_steps(10);
+        assert_eq!(zoom(&harness), 2.0);
+        harness.key_press(Key::Enter);
+        harness.run_steps(3);
+        assert_eq!(names(&harness), ["a.mp4", "b.mp4"]);
+        assert_eq!(zoom(&harness), 1.0);
+    }
+
+    #[test]
+    fn dragging_moves_the_map_and_selects_nothing() {
+        let mut harness = harness(sample(), Deleting::Off);
+        harness.key_press(Key::Plus);
+        harness.run_steps(10);
+        let (from, to) = (pos2(700.0, 300.0), pos2(760.0, 350.0));
+        harness.hover_at(from);
+        harness.run_steps(2);
+        let before = harness.state().results.treemap.target().unwrap();
+        harness.drag_at(from);
+        harness.step();
+        harness.hover_at(to);
+        harness.run_steps(2);
+        harness.drop_at(to);
+        harness.hover_at(to);
+        harness.run_steps(3);
+
+        let results = &harness.state().results;
+        assert_eq!(results.selected, None);
+        let after = results.treemap.target().unwrap();
+        assert_eq!(after.node, before.node);
+        let moved = (after.rect.x - before.rect.x, after.rect.y - before.rect.y);
+        assert!((moved.0 - 60.0).abs() < 0.01 && (moved.1 - 50.0).abs() < 0.01, "{moved:?}");
+
+        harness.drag_at(to);
+        harness.drop_at(to);
+        harness.run_steps(3);
+        assert_eq!(harness.state().results.selected, Some(before.node));
     }
 }

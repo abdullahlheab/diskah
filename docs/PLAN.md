@@ -5,6 +5,7 @@
 - [x] Parallel scanner that needs no administrator rights
 - [x] Real space on the drive: compression, hard links, links, online-only files, long paths
 - [x] Treemap with nested folders, merged small files and highlighting by kind or type
+- [x] Zooming into the treemap, down to single small files
 - [x] Contents, largest files and file types
 - [x] Hidden space as its own block, so totals match what Windows says is used
 - [x] All drives scanned at the same time on start

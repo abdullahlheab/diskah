@@ -20,6 +20,8 @@ colour says what kind of file it is.
   the total for a drive matches what Windows says is used.
 - **Three ways in.** Browse folder by folder, list the 500 largest files, or pick a file type and see
   where all of it is.
+- **Down to the smallest file.** Files too small to draw are merged into one block. Zoom in and the
+  block splits up into single files, each still in its place.
 - **Careful deleting.** To the Recycle Bin by default. The settings can turn deleting off, or add
   permanent deletion. Windows itself, whole drives and your user folder are always refused.
 
@@ -43,6 +45,9 @@ Then run `diskah`, or `diskah D:\some\folder` to scan just one folder.
 | Click | Select |
 | Double-click, <kbd>Enter</kbd> | Look inside a folder, or go to the folder a file is in |
 | Right-click | Open, show in Explorer, copy path, delete |
+| Mouse wheel, <kbd>+</kbd> <kbd>-</kbd> | Zoom the map |
+| Drag | Move around when zoomed in |
+| <kbd>0</kbd> | Show the whole map again |
 | <kbd>Backspace</kbd> | Up one folder |
 | <kbd>↑</kbd> <kbd>↓</kbd> | Move through the list |
 | <kbd>Del</kbd>, <kbd>Shift</kbd>+<kbd>Del</kbd> | Delete, after asking. The second is permanent, if allowed in the settings |
