@@ -18,6 +18,7 @@ mod shell;
 mod task;
 mod theme;
 mod treemap;
+mod update;
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -25,6 +26,7 @@ use std::sync::Arc;
 use eframe::egui;
 
 fn main() -> eframe::Result {
+    std::thread::spawn(update::clean_up);
     let folder = std::env::args_os().nth(1).map(PathBuf::from);
     let drives = Arc::new(drives::list);
     let icon = eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon.png"));

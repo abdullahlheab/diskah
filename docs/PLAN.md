@@ -11,7 +11,7 @@
 - [x] All drives scanned at the same time on start
 - [x] Recycle Bin and optional permanent deletion
 - [x] Light and dark
-- [ ] First release with a ready-made `diskah.exe`
+- [x] Installer, releases on GitHub and updates from within the app
 
 ## Next: 0.2, instant scans
 

@@ -5,6 +5,7 @@ use eframe::egui::{self, RichText, ThemePreference, Ui};
 use serde::{Deserialize, Serialize};
 
 use crate::theme;
+use crate::update::Updates;
 
 const MAX_RECENT: usize = 5;
 
@@ -37,57 +38,69 @@ impl Settings {
 }
 
 /// Shows the settings dialog. Returns false once it should close.
-pub fn dialog(ctx: &egui::Context, settings: &mut Settings) -> bool {
+pub fn dialog(ctx: &egui::Context, settings: &mut Settings, updates: &mut Updates) -> bool {
     let response = theme::modal(ctx, "settings").show(ctx, |ui| {
         ui.set_width(400.0);
         ui.heading("Settings");
-
-        section(ui, "Deleting files");
-        let deleting = &mut settings.deleting;
-        choice(ui, deleting, Deleting::Off, "Off", "Only look. Nothing can be deleted from here.");
-        choice(
-            ui,
-            deleting,
-            Deleting::RecycleBin,
-            "Recycle Bin",
-            "Deleted items can be restored. Space is freed once the bin is emptied.",
-        );
-        choice(
-            ui,
-            deleting,
-            Deleting::RecycleBinAndPermanent,
-            "Recycle Bin, or permanently",
-            "Adds a second option that skips the bin and cannot be undone.",
-        );
-
-        section(ui, "Sizes");
-        let metric = &mut settings.metric;
-        choice(
-            ui,
-            metric,
-            Metric::OnDisk,
-            "Space used on the drive",
-            "Online-only OneDrive files count as nothing, shared files count once.",
-        );
-        choice(
-            ui,
-            metric,
-            Metric::Logical,
-            "File size",
-            "The full length of every file, wherever it is stored.",
-        );
-
-        section(ui, "Appearance");
-        ui.horizontal(|ui| {
-            ui.selectable_value(&mut settings.theme, ThemePreference::System, "Same as Windows");
-            ui.selectable_value(&mut settings.theme, ThemePreference::Light, "Light");
-            ui.selectable_value(&mut settings.theme, ThemePreference::Dark, "Dark");
-        });
-
+        // Leaves room for the heading and the button in a small window.
+        let height = ctx.content_rect().height() - 150.0;
+        let scroll = egui::ScrollArea::vertical()
+            .auto_shrink([false, true])
+            .max_height(height)
+            // Or else the dialog would grow to its size bit by bit.
+            .min_scrolled_height(height);
+        scroll.show(ui, |ui| sections(ui, settings, updates));
         ui.add_space(16.0);
         ui.button("Done").clicked()
     });
     !(response.inner || response.should_close())
+}
+
+fn sections(ui: &mut Ui, settings: &mut Settings, updates: &mut Updates) {
+    section(ui, "Deleting files");
+    let deleting = &mut settings.deleting;
+    choice(ui, deleting, Deleting::Off, "Off", "Only look. Nothing can be deleted from here.");
+    choice(
+        ui,
+        deleting,
+        Deleting::RecycleBin,
+        "Recycle Bin",
+        "Deleted items can be restored. Space is freed once the bin is emptied.",
+    );
+    choice(
+        ui,
+        deleting,
+        Deleting::RecycleBinAndPermanent,
+        "Recycle Bin, or permanently",
+        "Adds a second option that skips the bin and cannot be undone.",
+    );
+
+    section(ui, "Sizes");
+    let metric = &mut settings.metric;
+    choice(
+        ui,
+        metric,
+        Metric::OnDisk,
+        "Space used on the drive",
+        "Online-only OneDrive files count as nothing, shared files count once.",
+    );
+    choice(
+        ui,
+        metric,
+        Metric::Logical,
+        "File size",
+        "The full length of every file, wherever it is stored.",
+    );
+
+    section(ui, "Appearance");
+    ui.horizontal(|ui| {
+        ui.selectable_value(&mut settings.theme, ThemePreference::System, "Same as Windows");
+        ui.selectable_value(&mut settings.theme, ThemePreference::Light, "Light");
+        ui.selectable_value(&mut settings.theme, ThemePreference::Dark, "Dark");
+    });
+
+    section(ui, "Updates");
+    updates.show(ui);
 }
 
 fn section(ui: &mut Ui, title: &str) {

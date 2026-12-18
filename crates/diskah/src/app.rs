@@ -7,11 +7,13 @@ use eframe::egui::{self, Align, Layout, RichText, Ui};
 use crate::home::{self, Home, ListDrives, usage_bar};
 use crate::scans::{Running, Scans, State};
 use crate::settings::{self, Settings};
+use crate::update::{self, Updates};
 use crate::{drives, results, theme};
 
 pub struct App {
     settings: Settings,
     settings_open: bool,
+    updates: Updates,
     home: Home,
     scans: Scans,
     /// The scan on the screen, or else it is the start screen.
@@ -30,8 +32,14 @@ impl App {
             storage.and_then(|s| eframe::get_value(s, eframe::APP_KEY)).unwrap_or_default();
         ctx.set_theme(settings.theme);
         let home = Home::new(list_drives);
-        let mut app =
-            Self { settings, settings_open: false, home, scans: Scans::default(), open: None };
+        let mut app = Self {
+            settings,
+            settings_open: false,
+            updates: Updates::default(),
+            home,
+            scans: Scans::default(),
+            open: None,
+        };
         match folder {
             Some(folder) => app.scan(ctx, folder),
             None => app.go_home(ctx, None),
@@ -106,8 +114,16 @@ impl App {
             }
         }
         if self.settings_open {
-            self.settings_open = settings::dialog(&ctx, &mut self.settings);
+            self.settings_open = settings::dialog(&ctx, &mut self.settings, &mut self.updates);
             ctx.set_theme(self.settings.theme);
+            if !self.settings_open {
+                self.updates.closed();
+            } else if let Some(installer) = self.updates.take_installer() {
+                match update::install(&installer) {
+                    Ok(()) => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+                    Err(error) => self.updates.fail(error),
+                }
+            }
         }
     }
 }
@@ -344,6 +360,20 @@ mod tests {
         let mut harness = harness(Vec::new(), Some(dir.path().join("missing")));
         wait(&mut harness, |app| app.open.is_none());
         assert!(harness.query_by_label_contains("cannot read").is_some());
+    }
+
+    #[test]
+    fn settings_fit_into_the_smallest_window() {
+        let mut harness = harness(Vec::new(), None);
+        harness.set_size(egui::vec2(720.0, 460.0));
+        harness.run_steps(2);
+        harness.get_by_label("Settings").click();
+        harness.run_steps(5);
+        let window = harness.ctx.content_rect();
+        assert!(window.contains_rect(harness.get_by_label("Done").rect()));
+        harness.get_by_label("Check for updates").scroll_to_me();
+        harness.run_steps(30);
+        assert!(window.contains_rect(harness.get_by_label("Check for updates").rect()));
     }
 
     #[test]

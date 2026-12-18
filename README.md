@@ -29,8 +29,20 @@ colour says what kind of file it is.
 
 ## Getting it
 
-There is no download yet. To build it you need Windows 10 or 11, [Rust](https://rustup.rs) 1.95 or
-newer, and the Visual Studio Build Tools that the Rust installer offers to set up.
+**[Download diskah-setup.exe](https://github.com/abdullahlheab/diskah/releases/latest/download/diskah-setup.exe)**
+for Windows 10 or 11 and open it. It installs for your account only, so it needs no administrator
+rights, and you can remove it in the Windows settings like any other app.
+
+The installer is not signed, because certificates for that cost money every year. Windows may
+therefore say that it protected your PC. If you trust this download, choose **More info**, then
+**Run anyway**.
+
+To get a newer version, open **Settings** in diskah and press **Check for updates**.
+
+### Building it yourself
+
+You need [Rust](https://rustup.rs) 1.95 or newer, and the Visual Studio Build Tools that the Rust
+installer offers to set up.
 
 ```powershell
 cargo install --git https://github.com/abdullahlheab/diskah diskah
@@ -66,7 +78,9 @@ Then run `diskah`, or `diskah D:\some\folder` to scan just one folder.
 - Windows sometimes lists an old size for a file that has been changed but not opened since. diskah
   shows what Windows lists, since opening every file to check would be many times slower.
 - Links to other folders are shown but not followed, so nothing is counted twice.
-- It never contacts the internet, and never causes OneDrive to download anything.
+- It only uses the internet when you press **Check for updates**, to ask GitHub for the newest
+  version. Nothing about you or your files is sent.
+- It never causes OneDrive to download anything.
 
 ## The code
 
@@ -81,7 +95,8 @@ cargo run --release -p diskah-core --example scan D:\   # just a summary in the 
 cargo test --workspace
 ```
 
-What comes next is in [docs/PLAN.md](docs/PLAN.md).
+What comes next is in [docs/PLAN.md](docs/PLAN.md), and how to publish a new version in
+[docs/RELEASING.md](docs/RELEASING.md).
 
 ## License
 
