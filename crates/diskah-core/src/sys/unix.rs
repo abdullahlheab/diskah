@@ -111,9 +111,11 @@ mod macos {
         /// Whether to enter the folder at `path`, which is on `device`, coming
         /// from one on `parent`.
         pub fn reaches(&self, path: &Path, device: u64, parent: u64) -> bool {
-            device == parent
-                || self.system == Some((parent, device)) && path != Path::new(DATA)
-                || PARTS.iter().any(|part| path == Path::new(part))
+            // macOS can give both the same number, so this comes first.
+            path != Path::new(DATA)
+                && (device == parent
+                    || self.system == Some((parent, device))
+                    || PARTS.iter().any(|part| path == Path::new(part)))
         }
     }
 
