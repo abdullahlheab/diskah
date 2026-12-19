@@ -126,6 +126,8 @@ deleted, diskah lists everything, and you can still remove single items from tha
 - Windows sometimes lists an old size for a file that has been changed but not opened since. diskah
   shows what Windows lists, since opening every file to check would be many times slower.
 - Links to other folders are shown but not followed, so nothing is counted twice.
+- Sizes are written the way each system does: 1 KB is 1024 bytes on Windows and 1000 on macOS and
+  Linux.
 - It only uses the internet when you press **Check for updates**, to ask GitHub for the newest
   version. Nothing about you or your files is sent.
 - It never causes OneDrive or iCloud to download anything.
