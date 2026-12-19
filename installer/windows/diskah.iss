@@ -1,10 +1,10 @@
 ; The Windows installer, made with Inno Setup (https://jrsoftware.org/isinfo.php).
 ;
-;   ISCC /DVersion=0.1.0 /DProgram=C:\path\to\diskah.exe installer\diskah.iss
+;   ISCC /DVersion=0.1.0 /DProgram=C:\path\to\diskah.exe installer\windows\diskah.iss
 ;
 ; It installs for the current user only, so it never asks for an administrator.
 ; The app updates itself by running the installer of the new version, see
-; crates/diskah/src/update.rs.
+; crates/diskah/src/sys/windows/update.rs.
 
 [Setup]
 ; Never change this: it is how Windows knows an update from another program.
@@ -23,7 +23,7 @@ DefaultDirName={autopf}\diskah
 DisableDirPage=yes
 DisableProgramGroupPage=yes
 UninstallDisplayIcon={app}\diskah.exe
-SetupIconFile=..\crates\diskah\assets\icon.ico
+SetupIconFile=..\..\crates\diskah\assets\icon.ico
 WizardStyle=modern dynamic
 Compression=lzma2/max
 SolidCompression=yes
@@ -39,7 +39,7 @@ Name: desktop; Description: "Put an icon on the desktop"; Flags: unchecked
 
 [Files]
 Source: "{#Program}"; DestDir: "{app}"; DestName: "diskah.exe"; Flags: ignoreversion
-Source: "..\LICENSE"; DestDir: "{app}"; DestName: "LICENSE.txt"; Flags: ignoreversion
+Source: "..\..\LICENSE"; DestDir: "{app}"; DestName: "LICENSE.txt"; Flags: ignoreversion
 
 [Icons]
 Name: "{autoprograms}\diskah"; Filename: "{app}\diskah.exe"

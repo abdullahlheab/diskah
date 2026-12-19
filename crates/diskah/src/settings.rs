@@ -4,6 +4,7 @@ use diskah_core::Metric;
 use eframe::egui::{self, RichText, ThemePreference, Ui};
 use serde::{Deserialize, Serialize};
 
+use crate::sys::{BIN, NAME, ON_DISK};
 use crate::theme;
 use crate::update::Updates;
 
@@ -64,26 +65,20 @@ fn sections(ui: &mut Ui, settings: &mut Settings, updates: &mut Updates) {
         ui,
         deleting,
         Deleting::RecycleBin,
-        "Recycle Bin",
-        "Deleted items can be restored. Space is freed once the bin is emptied.",
+        BIN,
+        "Deleted items can be restored. Space is freed once it is emptied.",
     );
     choice(
         ui,
         deleting,
         Deleting::RecycleBinAndPermanent,
-        "Recycle Bin, or permanently",
-        "Adds a second option that skips the bin and cannot be undone.",
+        &format!("{BIN}, or permanently"),
+        "Adds a second option that cannot be undone.",
     );
 
     section(ui, "Sizes");
     let metric = &mut settings.metric;
-    choice(
-        ui,
-        metric,
-        Metric::OnDisk,
-        "Space used on the drive",
-        "Online-only OneDrive files count as nothing, shared files count once.",
-    );
+    choice(ui, metric, Metric::OnDisk, "Space used on the drive", ON_DISK);
     choice(
         ui,
         metric,
@@ -94,7 +89,11 @@ fn sections(ui: &mut Ui, settings: &mut Settings, updates: &mut Updates) {
 
     section(ui, "Appearance");
     ui.horizontal(|ui| {
-        ui.selectable_value(&mut settings.theme, ThemePreference::System, "Same as Windows");
+        ui.selectable_value(
+            &mut settings.theme,
+            ThemePreference::System,
+            format!("Same as {NAME}"),
+        );
         ui.selectable_value(&mut settings.theme, ThemePreference::Light, "Light");
         ui.selectable_value(&mut settings.theme, ThemePreference::Dark, "Dark");
     });

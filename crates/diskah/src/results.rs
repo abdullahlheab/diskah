@@ -15,11 +15,11 @@ use egui_extras::{Column, TableBuilder};
 
 use crate::app::top_bar;
 use crate::delete::{self, Method, Owner};
-use crate::hidden;
+use crate::drives;
 use crate::home::usage_bar;
 use crate::picked::{Added, CtrlTap, Keys, Picked, Undone};
 use crate::settings::{Deleting, Settings};
-use crate::shell;
+use crate::sys::{BIN, CTRL, FILE_MANAGER, MORE_ACCESS, RESCAN_KEY, hidden, shell};
 use crate::task::Task;
 use crate::theme;
 use crate::treemap::{Highlight, Scene, Treemap};
@@ -73,8 +73,8 @@ struct Question {
     method: Method,
     /// Ticked by hand before a permanent deletion.
     understood: bool,
-    /// Any of it is also on OneDrive.
-    synced: bool,
+    /// Where else it would be deleted, if any of it is synced.
+    synced: Option<&'static str>,
 }
 
 struct Running {
@@ -186,7 +186,7 @@ impl Results {
             }
             Action::Pick(id) => self.pick(settings, id),
             Action::TakeOut(id) => {
-                let text = format!("Took “{}” out. Ctrl+Z puts it back.", self.name(id));
+                let text = format!("Took “{}” out. {CTRL}+Z puts it back.", self.name(id));
                 self.notice = Some((text, false));
                 self.picked.take_out(id);
                 self.picked_changed(settings);
@@ -200,7 +200,7 @@ impl Results {
             }
             Action::Clear => {
                 self.picked.clear();
-                let text = "Cleared the selection. Ctrl+Z brings it back.".to_owned();
+                let text = format!("Cleared the selection. {CTRL}+Z brings it back.");
                 self.notice = Some((text, false));
             }
             Action::StopPicking => {
@@ -240,7 +240,7 @@ impl Results {
             Action::AskToDelete(items, method) => {
                 self.notice = None;
                 let list = items.len() > 1;
-                let (understood, synced) = (false, false);
+                let (understood, synced) = (false, None);
                 self.ask(settings, Question { items, list, method, understood, synced });
             }
             Action::Delete => {
@@ -254,7 +254,7 @@ impl Results {
             Action::Leave(exit) => {
                 // Only scans of whole drives are still there on return.
                 let is_lost = match exit {
-                    Exit::Home => tree.root_path().parent().is_some(),
+                    Exit::Home => drives::at(tree.root_path()).is_none(),
                     Exit::Rescan(_) => true,
                     Exit::OpenSettings => false,
                 };
@@ -309,7 +309,7 @@ impl Results {
         } else {
             match self.picked.add(&self.scan.tree, id) {
                 Added::Already if !starting => {
-                    format!("“{name}” is already selected. Ctrl+click takes it out.")
+                    format!("“{name}” is already selected. {CTRL}+click takes it out.")
                 }
                 Added::Within(folder) => {
                     format!("“{name}” is already included in “{}”.", self.name(folder))
@@ -348,7 +348,7 @@ impl Results {
         }
         let tree = &self.scan.tree;
         question.items.sort_by_key(|&id| Reverse(tree.node(id).weight(settings.metric)));
-        question.synced = question.items.iter().any(|&id| delete::is_synced(&tree.path(id)));
+        question.synced = question.items.iter().find_map(|&id| delete::synced_with(&tree.path(id)));
         self.question = Some(question);
     }
 
@@ -402,7 +402,7 @@ impl Results {
             };
             return match method {
                 Method::RecycleBin => {
-                    format!("Moved {what} to the Recycle Bin. Empty the bin to free {size}.")
+                    format!("Moved {what} to the {BIN}. Empty it to free {size}.")
                 }
                 Method::Permanent => format!("Deleted {what} ({size})."),
             };
@@ -412,7 +412,7 @@ impl Results {
             let all = count_items(gone.len() + failed.len());
             let part = format!("{} of {all}", format_count(gone.len() as u64));
             text = match method {
-                Method::RecycleBin => format!("Moved {part} to the Recycle Bin. "),
+                Method::RecycleBin => format!("Moved {part} to the {BIN}. "),
                 Method::Permanent => format!("Deleted {part}. "),
             };
         }
@@ -479,11 +479,16 @@ impl Results {
         if pressed(Modifiers::NONE, Key::Backspace) || pressed(Modifiers::ALT, Key::ArrowLeft) {
             actions.push(Action::Up);
         }
-        if pressed(Modifiers::NONE, Key::F5) {
+        if pressed(Modifiers::NONE, Key::F5) || pressed(Modifiers::COMMAND, Key::R) {
             actions.push(Action::Leave(Exit::Rescan(self.scan.tree.root_path().to_owned())));
         }
-        let permanent = pressed(Modifiers::SHIFT, Key::Delete);
-        if permanent || pressed(Modifiers::NONE, Key::Delete) {
+        // The second ones are for keyboards without a Delete key, like on a Mac.
+        let permanent = pressed(Modifiers::SHIFT, Key::Delete)
+            || pressed(Modifiers::COMMAND | Modifiers::ALT, Key::Backspace);
+        if permanent
+            || pressed(Modifiers::NONE, Key::Delete)
+            || pressed(Modifiers::COMMAND, Key::Backspace)
+        {
             let method = if permanent { Method::Permanent } else { Method::RecycleBin };
             let items = match self.selected {
                 Some(id) if self.refusal(id).is_none() => vec![id],
@@ -598,7 +603,7 @@ impl Results {
                 if ui.button("Settings").clicked() {
                     right.push(Action::Leave(Exit::OpenSettings));
                 }
-                if ui.button("Rescan").on_hover_text("F5").clicked() {
+                if ui.button("Rescan").on_hover_text(RESCAN_KEY).clicked() {
                     right.push(Action::Leave(Exit::Rescan(tree.root_path().to_owned())));
                 }
                 let total = tree.node(self.folder).weight(settings.metric);
@@ -693,13 +698,14 @@ impl Results {
             } else if ui.button("Clear").clicked() {
                 actions.push(Action::Clear);
             }
+            let help = match items {
+                [] => "Click everything you want to delete.".to_owned(),
+                _ => format!("Click adds, {CTRL}+click takes out, {CTRL}+Z undoes."),
+            };
             let (text, color) = match &self.notice {
                 Some((text, true)) => (text.as_str(), palette.danger),
                 Some((text, false)) => (text.as_str(), palette.ink),
-                None if items.is_empty() => {
-                    ("Click everything you want to delete.", palette.ink_soft)
-                }
-                None => ("Click adds, Ctrl+click takes out, Ctrl+Z undoes.", palette.ink_soft),
+                None => (help.as_str(), palette.ink_soft),
             };
             ui.add(Label::new(RichText::new(text).color(color)).truncate());
         });
@@ -731,7 +737,7 @@ impl Results {
                 }
                 None => "What is in them is missing from the totals.".to_owned(),
             });
-            ui.label("Running diskah as administrator may show more.");
+            ui.label(MORE_ACCESS);
             ui.add_space(4.0);
             for &id in self.scan.unreadable.iter().take(8) {
                 let path = self.scan.tree.path(id).display().to_string();
@@ -888,19 +894,19 @@ impl Results {
                 .interact_pointer_pos()
                 .is_some_and(|pos| self.treemap.on_frame(&tile, pos, response.rect));
             let unclear = match actions.get(before) {
-                Some(Action::Pick(_)) if !is_item => {
-                    Some("Zoom in with the mouse wheel to select small items one by one.")
-                }
+                Some(Action::Pick(_)) if !is_item => Some(
+                    "Zoom in with the mouse wheel to select small items one by one.".to_owned(),
+                ),
                 Some(Action::Pick(_)) if on_frame => {
-                    Some("To select a whole folder, click its name.")
+                    Some("To select a whole folder, click its name.".to_owned())
                 }
                 Some(Action::TakeOut(_)) if !is_item || on_frame => {
-                    Some("To take out a whole folder, Ctrl+click its name.")
+                    Some(format!("To take out a whole folder, {CTRL}+click its name."))
                 }
                 _ => None,
             };
             if let Some(text) = unclear {
-                actions[before] = Action::Tell(text.to_owned());
+                actions[before] = Action::Tell(text);
             }
             if actions.len() > before {
                 self.scroll_to = Some(id);
@@ -998,7 +1004,7 @@ impl Results {
             return;
         }
         item(ui, "Open", Action::Open(id));
-        item(ui, "Show in Explorer", Action::Reveal(id));
+        item(ui, &format!("Show in {FILE_MANAGER}"), Action::Reveal(id));
         item(ui, "Copy path", Action::CopyPath(id));
         if settings.deleting == Deleting::Off {
             return;
@@ -1051,7 +1057,7 @@ impl Results {
             };
             ui.heading(match permanent {
                 true => format!("Delete{what} permanently?"),
-                false => format!("Move{what} to the Recycle Bin?"),
+                false => format!("Move{what} to the {BIN}?"),
             });
             ui.add_space(8.0);
             if let ([id], false) = (&question.items[..], question.list) {
@@ -1068,12 +1074,12 @@ impl Results {
             if question.list {
                 self.question_list(ui, settings, &question.items, actions);
             }
-            if question.synced {
+            if let Some(service) = question.synced {
                 let what = if question.items.len() == 1 { "This" } else { "Some of this" };
                 ui.add_space(8.0);
                 ui.label(format!(
-                    "{what} is synced with OneDrive. It will also be deleted from OneDrive and \
-                     from your other devices."
+                    "{what} is synced with {service}. It will also be deleted there and on your \
+                     other devices."
                 ));
             }
             if permanent {
@@ -1084,8 +1090,8 @@ impl Results {
             let mut cancelled = false;
             ui.horizontal(|ui| {
                 let (label, fill) = match permanent {
-                    true => ("Delete permanently", palette.danger),
-                    false => ("Move to Recycle Bin", palette.accent),
+                    true => ("Delete permanently".to_owned(), palette.danger),
+                    false => (format!("Move to {BIN}"), palette.accent),
                 };
                 let button = egui::Button::new(RichText::new(label).color(theme::ink_on(fill)));
                 let allowed = !permanent || question.understood;
@@ -1121,7 +1127,8 @@ impl Results {
                     ui.set_min_size(size);
                     ui.add_space(10.0);
                     let button = egui::Button::new("×").min_size(vec2(24.0, 0.0));
-                    let button = ui.add(button).on_hover_text("Take out. Ctrl+Z puts it back");
+                    let button =
+                        ui.add(button).on_hover_text(format!("Take out. {CTRL}+Z puts it back"));
                     // The next row moves up, so a second click would hit that.
                     if button.clicked() && !button.double_clicked() && !button.triple_clicked() {
                         actions.push(Action::TakeOut(id));
@@ -1166,7 +1173,7 @@ fn delete_label(method: Method, count: usize) -> String {
         _ => format!(" {}", count_items(count)),
     };
     match method {
-        Method::RecycleBin => format!("Move{what} to Recycle Bin…"),
+        Method::RecycleBin => format!("Move{what} to {BIN}…"),
         Method::Permanent => format!("Delete{what} permanently…"),
     }
 }
@@ -1292,6 +1299,8 @@ mod tests {
     use egui_kittest::Harness;
     use egui_kittest::kittest::Queryable;
 
+    use crate::sys::CTRL_HELD;
+
     struct State {
         results: Results,
         settings: Settings,
@@ -1317,7 +1326,7 @@ mod tests {
 
     fn sample() -> Tree {
         Tree::from_files(
-            PathBuf::from(r"D:\stuff"),
+            PathBuf::from(if cfg!(windows) { r"D:\stuff" } else { "/stuff" }),
             &[("movies/a.mp4", 600), ("movies/b.mp4", 300), ("backup.zip", 400), ("notes", 50)],
         )
     }
@@ -1386,7 +1395,8 @@ mod tests {
         let mut harness = harness(sample_with_hidden_space(), Deleting::RecycleBinAndPermanent);
         open_menu(&mut harness, "Hidden");
         assert!(harness.query_by_label("Look inside").is_some());
-        for action in ["Open", "Show in Explorer", "Copy path", "Move to Recycle Bin…"] {
+        let (show, bin) = (format!("Show in {FILE_MANAGER}"), format!("Move to {BIN}…"));
+        for action in ["Open", &show, "Copy path", &bin] {
             assert!(harness.query_by_label(action).is_none(), "{action}");
         }
         harness.key_press(Key::Escape);
@@ -1413,8 +1423,8 @@ mod tests {
         ] {
             let mut harness = harness(sample(), deleting);
             open_menu(&mut harness, "backup.zip");
-            assert!(harness.query_by_label("Show in Explorer").is_some());
-            assert_eq!(harness.query_by_label("Move to Recycle Bin…").is_some(), bin);
+            assert!(harness.query_by_label(&format!("Show in {FILE_MANAGER}")).is_some());
+            assert_eq!(harness.query_by_label(&format!("Move to {BIN}…")).is_some(), bin);
             assert_eq!(harness.query_by_label("Delete permanently…").is_some(), permanent);
         }
     }
@@ -1577,16 +1587,14 @@ mod tests {
         assert_eq!(harness.state().results.selected, Some(before.node));
     }
 
-    const CTRL: Modifiers = Modifiers::COMMAND.plus(Modifiers::CTRL);
-
     fn tap_ctrl(harness: &mut Harness<'_, State>) {
-        harness.event(egui::Event::ModifiersChanged(CTRL));
+        harness.event(egui::Event::ModifiersChanged(CTRL_HELD));
         harness.event(egui::Event::ModifiersChanged(Modifiers::NONE));
         harness.run_steps(3);
     }
 
     fn undo(harness: &mut Harness<'_, State>) {
-        harness.key_press_modifiers(CTRL, Key::Z);
+        harness.key_press_modifiers(CTRL_HELD, Key::Z);
         harness.run_steps(3);
     }
 
@@ -1596,7 +1604,7 @@ mod tests {
     }
 
     fn ctrl_click(harness: &mut Harness<'_, State>, label: &str) {
-        harness.get_by_label(label).click_modifiers(CTRL);
+        harness.get_by_label(label).click_modifiers(CTRL_HELD);
         harness.run_steps(3);
     }
 
@@ -1604,7 +1612,12 @@ mod tests {
         harness.hover_at(pos);
         for pressed in [true, false] {
             let button = egui::PointerButton::Primary;
-            harness.event(egui::Event::PointerButton { pos, button, pressed, modifiers: CTRL });
+            harness.event(egui::Event::PointerButton {
+                pos,
+                button,
+                pressed,
+                modifiers: CTRL_HELD,
+            });
         }
         harness.run_steps(3);
     }
@@ -1660,7 +1673,7 @@ mod tests {
         }
         assert_eq!(picked(&harness), ["notes", "movies", "backup.zip"]);
         assert!(harness.query_by_label("3 selected, 1.32 KB").is_some());
-        assert!(harness.query_by_label("Move 3 items to Recycle Bin…").is_some());
+        assert!(harness.query_by_label(&format!("Move 3 items to {BIN}…")).is_some());
 
         click(&mut harness, "movies");
         tap_ctrl(&mut harness);
@@ -1719,13 +1732,14 @@ mod tests {
         }
         ctrl_click(&mut harness, "movies");
         assert_eq!(picked(&harness), ["notes", "backup.zip"]);
-        assert_eq!(notice(&harness), "Took “movies” out. Ctrl+Z puts it back.");
+        assert_eq!(notice(&harness), format!("Took “movies” out. {CTRL}+Z puts it back."));
         undo(&mut harness);
         assert_eq!(picked(&harness), ["notes", "movies", "backup.zip"]);
 
         click(&mut harness, "movies");
         assert_eq!(picked(&harness), ["notes", "movies", "backup.zip"]);
-        assert_eq!(notice(&harness), "“movies” is already selected. Ctrl+click takes it out.");
+        let text = format!("“movies” is already selected. {CTRL}+click takes it out.");
+        assert_eq!(notice(&harness), text);
 
         for name in ["notes", "movies", "backup.zip"] {
             ctrl_click(&mut harness, name);
@@ -1741,7 +1755,7 @@ mod tests {
         harness.ctx.options_mut(|o| o.input_options.max_double_click_delay = 10.0);
         for (clicks, expected) in [(2, vec![]), (3, vec!["movies"]), (1, vec![])] {
             for _ in 0..clicks {
-                harness.get_by_label("movies").click_modifiers(CTRL);
+                harness.get_by_label("movies").click_modifiers(CTRL_HELD);
             }
             harness.run_steps(3);
             assert_eq!(picked(&harness), expected);
@@ -1752,7 +1766,7 @@ mod tests {
     #[test]
     fn ctrl_in_shortcuts_and_zooming_does_not_turn_picking_on() {
         let mut harness = harness(sample(), Deleting::RecycleBin);
-        harness.key_press_modifiers(CTRL, Key::A);
+        harness.key_press_modifiers(CTRL_HELD, Key::A);
         harness.run_steps(3);
         assert!(!is_picking(&harness));
         undo(&mut harness);
@@ -1779,9 +1793,9 @@ mod tests {
             for label in [
                 "1 selected, 50 B",
                 "Clear",
-                "Click adds, Ctrl+click takes out, Ctrl+Z undoes.",
+                &format!("Click adds, {CTRL}+click takes out, {CTRL}+Z undoes."),
                 "Delete 1 item permanently…",
-                "Move 1 item to Recycle Bin…",
+                &format!("Move 1 item to {BIN}…"),
             ] {
                 let rect = harness.get_by_label(label).rect();
                 assert!(window.contains_rect(rect) && rect.left() >= left, "{label}: {rect:?}");
@@ -1858,7 +1872,8 @@ mod tests {
 
         ctrl_click_at(&mut harness, movies.left_bottom() + vec2(1.0, -40.0));
         assert_eq!(picked(&harness), ["backup.zip", "movies"]);
-        assert_eq!(notice(&harness), "To take out a whole folder, Ctrl+click its name.");
+        let text = format!("To take out a whole folder, {CTRL}+click its name.");
+        assert_eq!(notice(&harness), text);
         ctrl_click_at(&mut harness, movies.center_top() + vec2(0.0, 8.0));
         assert_eq!(picked(&harness), ["backup.zip"]);
         undo(&mut harness);
@@ -1901,7 +1916,7 @@ mod tests {
 
         open_menu(&mut harness, "backup.zip");
         assert_eq!(picked(&harness), ["notes", "movies"], "a right click picks nothing");
-        harness.get_all_by_label("Move 2 items to Recycle Bin…").next().unwrap().click();
+        harness.get_all_by_label(&format!("Move 2 items to {BIN}…")).next().unwrap().click();
         harness.run_steps(3);
         let question = harness.state().results.question.as_ref().unwrap();
         assert_eq!(question.items.len(), 2);
@@ -1913,7 +1928,7 @@ mod tests {
         tap_ctrl(&mut harness);
         assert!(!is_picking(&harness));
         assert!(notice(&harness).contains("turned off in the settings"));
-        harness.get_by_label("notes").click_modifiers(CTRL);
+        harness.get_by_label("notes").click_modifiers(CTRL_HELD);
         harness.run_steps(3);
         assert!(!is_picking(&harness));
         open_menu(&mut harness, "movies");
@@ -1942,7 +1957,7 @@ mod tests {
         }
         harness.key_press(Key::Delete);
         harness.run_steps(3);
-        assert!(harness.query_by_label("Move 3 items to the Recycle Bin?").is_some());
+        assert!(harness.query_by_label(&format!("Move 3 items to the {BIN}?")).is_some());
         assert!(harness.query_by_label("1.32 KB, 4 files").is_some());
         let listed = |harness: &Harness<'_, State>| -> Vec<String> {
             let results = &harness.state().results;
@@ -1975,9 +1990,14 @@ mod tests {
     fn deleting_several_removes_them_and_keeps_what_failed_selected() {
         let dir = tempfile::tempdir().unwrap();
         let path = |name: &str| dir.path().join(name);
+        // What keeps something from being deleted: on Windows that it is in use,
+        // elsewhere that its folder may not be changed.
+        let one = if cfg!(windows) { "one" } else { "one/in" };
         std::fs::create_dir(path("folder")).unwrap();
-        for (name, size) in
-            [("folder/in", 40_000), ("one", 30_000), ("two", 20_000), ("kept", 9_000)]
+        if !cfg!(windows) {
+            std::fs::create_dir(path("one")).unwrap();
+        }
+        for (name, size) in [("folder/in", 40_000), (one, 30_000), ("two", 20_000), ("kept", 9_000)]
         {
             std::fs::write(path(name), vec![1; size]).unwrap();
         }
@@ -1988,8 +2008,19 @@ mod tests {
             click(&mut harness, name);
         }
 
-        use std::os::windows::fs::OpenOptionsExt;
-        let in_use = std::fs::File::options().read(true).share_mode(0).open(path("one")).unwrap();
+        #[cfg(windows)]
+        let in_use = {
+            use std::os::windows::fs::OpenOptionsExt;
+            std::fs::File::options().read(true).share_mode(0).open(path("one")).unwrap()
+        };
+        #[cfg(unix)]
+        let allow_changes = |allowed: bool| {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = if allowed { 0o755 } else { 0o555 };
+            std::fs::set_permissions(path("one"), PermissionsExt::from_mode(mode)).unwrap();
+        };
+        #[cfg(unix)]
+        allow_changes(false);
         let delete = |harness: &mut Harness<'_, State>, button: &str| {
             click(harness, button);
             click(harness, "Delete permanently");
@@ -2013,7 +2044,10 @@ mod tests {
         assert!(text.starts_with("Deleted 2 of 3 items. Could not delete “one”:"), "{text}");
         assert!(!path("folder").exists() && path("one").exists() && !path("two").exists());
 
+        #[cfg(windows)]
         drop(in_use);
+        #[cfg(unix)]
+        allow_changes(true);
         delete(&mut harness, "Delete 1 item permanently…");
         assert_eq!(names(&harness), ["kept"]);
         assert!(!path("one").exists() && path("kept").exists());

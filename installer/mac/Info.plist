@@ -1,0 +1,45 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleName</key>
+  <string>diskah</string>
+  <key>CFBundleDisplayName</key>
+  <string>diskah</string>
+  <key>CFBundleIdentifier</key>
+  <string>io.github.abdullahlheab.diskah</string>
+  <key>CFBundleVersion</key>
+  <string>VERSION</string>
+  <key>CFBundleShortVersionString</key>
+  <string>VERSION</string>
+  <key>CFBundleExecutable</key>
+  <string>diskah</string>
+  <key>CFBundleIconFile</key>
+  <string>diskah</string>
+  <key>CFBundlePackageType</key>
+  <string>APPL</string>
+  <key>CFBundleInfoDictionaryVersion</key>
+  <string>6.0</string>
+  <key>CFBundleDevelopmentRegion</key>
+  <string>en</string>
+  <key>LSMinimumSystemVersion</key>
+  <string>11.0</string>
+  <key>LSApplicationCategoryType</key>
+  <string>public.app-category.utilities</string>
+  <key>NSHighResolutionCapable</key>
+  <true/>
+  <!-- What macOS shows when it asks whether diskah may look into these. -->
+  <key>NSDesktopFolderUsageDescription</key>
+  <string>diskah adds up how much space your files take.</string>
+  <key>NSDocumentsFolderUsageDescription</key>
+  <string>diskah adds up how much space your files take.</string>
+  <key>NSDownloadsFolderUsageDescription</key>
+  <string>diskah adds up how much space your files take.</string>
+  <key>NSRemovableVolumesUsageDescription</key>
+  <string>diskah adds up how much space your files take.</string>
+  <key>NSNetworkVolumesUsageDescription</key>
+  <string>diskah adds up how much space your files take.</string>
+  <key>NSAppDataUsageDescription</key>
+  <string>diskah adds up how much space your files take.</string>
+</dict>
+</plist>

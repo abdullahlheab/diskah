@@ -3,6 +3,8 @@
 use diskah_core::{NodeId, Tree};
 use eframe::egui::{Event, InputState, Key, Modifiers};
 
+use crate::sys::{CTRL_HELD, CTRL_KEYS};
+
 /// The items picked so far. While it is on, a plain click only ever adds, so
 /// that a slip of the mouse loses nothing.
 #[derive(Default)]
@@ -130,7 +132,7 @@ impl Picked {
     }
 }
 
-/// Notices when Ctrl is pressed and let go again with nothing in between. So
+/// Notices when Ctrl, or Cmd on a Mac, is pressed and let go again with nothing in between. So
 /// not when it is part of a shortcut, a click or zooming.
 #[derive(Default)]
 pub struct CtrlTap {
@@ -156,7 +158,7 @@ impl CtrlTap {
         for event in &input.events {
             match event {
                 Event::ModifiersChanged(now) => {
-                    if self.held == Modifiers::NONE && *now == CTRL {
+                    if self.held == Modifiers::NONE && *now == CTRL_HELD {
                         self.alone = true;
                     } else {
                         keys.tapped |= self.alone && *now == Modifiers::NONE;
@@ -165,10 +167,10 @@ impl CtrlTap {
                     self.held = *now;
                 }
                 // Comes along with the change above.
-                Event::Key { key: Key::ControlLeft | Key::ControlRight, .. } => {}
+                Event::Key { key, .. } if CTRL_KEYS.contains(key) => {}
                 Event::Key { key, pressed: true, repeat, modifiers, .. } => {
                     self.alone = false;
-                    if *key == Key::Z && *modifiers == CTRL && !repeat {
+                    if *key == Key::Z && *modifiers == CTRL_HELD && !repeat {
                         keys.undo += 1;
                     }
                 }
@@ -185,7 +187,7 @@ impl CtrlTap {
                 | Event::Paste(_)
                 | Event::Text(_) => self.alone = false,
                 Event::WindowFocused(false) => {
-                    // Windows reports all keys as released when leaving.
+                    // All keys are reported as released when leaving.
                     (self.held, self.alone, keys.tapped) = (Modifiers::NONE, false, false);
                 }
                 _ => {}
@@ -204,10 +206,6 @@ impl CtrlTap {
         self.alone = false;
     }
 }
-
-/// How egui reports Ctrl on Windows.
-const CTRL: Modifiers =
-    Modifiers { alt: false, ctrl: true, shift: false, mac_cmd: false, command: true };
 
 #[cfg(test)]
 mod tests {
@@ -349,32 +347,33 @@ mod tests {
         together
     }
 
-    const DOWN: Event = Event::ModifiersChanged(CTRL);
+    const DOWN: Event = Event::ModifiersChanged(CTRL_HELD);
     const UP: Event = Event::ModifiersChanged(Modifiers::NONE);
 
     #[test]
     fn only_ctrl_by_itself_is_a_tap() {
-        let tap = [DOWN, key(Key::ControlLeft, true, CTRL), key(Key::ControlLeft, false, CTRL), UP];
+        let tap =
+            [DOWN, key(CTRL_KEYS[0], true, CTRL_HELD), key(CTRL_KEYS[0], false, CTRL_HELD), UP];
         assert!(keys(&tap).tapped);
 
         let click = |pressed| Event::PointerButton {
             pos: pos2(1.0, 1.0),
             button: PointerButton::Primary,
             pressed,
-            modifiers: CTRL,
+            modifiers: CTRL_HELD,
         };
         let wheel = Event::MouseWheel {
             unit: egui::MouseWheelUnit::Line,
             delta: vec2(0.0, 1.0),
             phase: egui::TouchPhase::Move,
             source: egui::MouseWheelSource::Unknown,
-            modifiers: CTRL,
+            modifiers: CTRL_HELD,
         };
-        let ctrl_shift = Event::ModifiersChanged(CTRL | Modifiers::SHIFT);
-        let ctrl_alt = Event::ModifiersChanged(CTRL | Modifiers::ALT);
+        let ctrl_shift = Event::ModifiersChanged(CTRL_HELD | Modifiers::SHIFT);
+        let ctrl_alt = Event::ModifiersChanged(CTRL_HELD | Modifiers::ALT);
         for between in [
             vec![Event::Copy],
-            vec![key(Key::Num0, true, CTRL), key(Key::Num0, false, CTRL)],
+            vec![key(Key::Num0, true, CTRL_HELD), key(Key::Num0, false, CTRL_HELD)],
             vec![click(true), click(false)],
             vec![wheel],
             // Switching the keyboard language, and AltGr.
@@ -401,10 +400,10 @@ mod tests {
 
     #[test]
     fn holding_ctrl_z_undoes_only_once() {
-        let z = |pressed| key(Key::Z, pressed, CTRL);
+        let z = |pressed| key(Key::Z, pressed, CTRL_HELD);
         assert_eq!(keys(&[DOWN, z(true), z(true), z(true), z(false), UP]).undo, 1);
         assert_eq!(keys(&[DOWN, z(true), z(false), z(true), z(false), UP]).undo, 2);
-        let redo = key(Key::Z, true, CTRL | Modifiers::SHIFT);
+        let redo = key(Key::Z, true, CTRL_HELD | Modifiers::SHIFT);
         assert_eq!(keys(&[redo, key(Key::Z, true, Modifiers::NONE)]).undo, 0);
     }
 }

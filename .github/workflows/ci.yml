@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, mac-and-linux]
   pull_request:
 
 permissions:
@@ -13,9 +13,16 @@ env:
   RUSTFLAGS: -D warnings
 
 jobs:
-  windows:
-    name: Windows, everything
-    runs-on: windows-latest
+  check:
+    name: ${{ matrix.name }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: Windows, os: windows-latest }
+          - { name: macOS, os: macos-latest }
+          - { name: Linux, os: ubuntu-latest }
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
       - run: rustup update stable && rustup default stable
@@ -23,13 +30,8 @@ jobs:
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets
       - run: cargo test --workspace
-
-  linux:
-    name: Linux, scanner only
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7
-      - run: rustup update stable && rustup default stable
-      - uses: Swatinem/rust-cache@v2
-      - run: cargo clippy -p diskah-core --all-targets
-      - run: cargo test -p diskah-core
+      # These leave something in the Trash, use the internet or take a while.
+      - name: Tests that need a computer of their own
+        run: >
+          cargo test -p diskah -- --ignored --nocapture
+          recycling_moves another_drive_has nearly_everything_used a_large_file_arrives

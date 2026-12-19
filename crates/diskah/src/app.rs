@@ -18,6 +18,8 @@ pub struct App {
     scans: Scans,
     /// The scan on the screen, or else it is the start screen.
     open: Option<PathBuf>,
+    #[cfg(target_os = "macos")]
+    ctrl_click: CtrlClick,
 }
 
 impl App {
@@ -39,6 +41,8 @@ impl App {
             home,
             scans: Scans::default(),
             open: None,
+            #[cfg(target_os = "macos")]
+            ctrl_click: CtrlClick::default(),
         };
         match folder {
             Some(folder) => app.scan(ctx, folder),
@@ -135,6 +139,41 @@ impl eframe::App for App {
 
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
         eframe::set_value(storage, eframe::APP_KEY, &self.settings);
+    }
+
+    #[cfg(target_os = "macos")]
+    fn raw_input_hook(&mut self, _ctx: &egui::Context, input: &mut egui::RawInput) {
+        self.ctrl_click.translate(&mut input.events);
+    }
+}
+
+/// On a Mac, a click with Ctrl held down is another way to right-click.
+#[cfg(any(target_os = "macos", test))]
+#[derive(Default)]
+struct CtrlClick {
+    /// Ctrl may be let go first, but the click has to end as it started.
+    held: bool,
+}
+
+#[cfg(any(target_os = "macos", test))]
+impl CtrlClick {
+    fn translate(&mut self, events: &mut [egui::Event]) {
+        use egui::PointerButton::{Primary, Secondary};
+        for event in events {
+            let egui::Event::PointerButton { button, pressed, modifiers, .. } = event else {
+                continue;
+            };
+            if *button != Primary {
+                continue;
+            }
+            if *pressed {
+                self.held = modifiers.ctrl;
+            }
+            if self.held {
+                *button = Secondary;
+                self.held = *pressed;
+            }
+        }
     }
 }
 
@@ -308,6 +347,28 @@ mod tests {
         wait(&mut harness, |app| is_ready(app, &remote));
         assert!(harness.query_by_label_contains("two.mp4").is_some());
         assert!(is_ready(harness.state(), &local));
+    }
+
+    #[test]
+    fn ctrl_and_a_click_become_a_right_click() {
+        use egui::PointerButton::{Primary, Secondary};
+        let mut ctrl_click = CtrlClick::default();
+        let mut translate = |pressed: bool, ctrl: bool| {
+            let modifiers = egui::Modifiers { ctrl, ..Default::default() };
+            let pos = egui::Pos2::ZERO;
+            let button = Primary;
+            let mut events = [egui::Event::PointerButton { pos, button, pressed, modifiers }];
+            ctrl_click.translate(&mut events);
+            match events {
+                [egui::Event::PointerButton { button, .. }] => button,
+                _ => unreachable!(),
+            }
+        };
+        assert_eq!([translate(true, false), translate(false, false)], [Primary; 2]);
+        assert_eq!([translate(true, true), translate(false, true)], [Secondary; 2]);
+        // Ctrl changes while the button is down.
+        assert_eq!([translate(true, true), translate(false, false)], [Secondary; 2]);
+        assert_eq!([translate(true, false), translate(false, true)], [Primary; 2]);
     }
 
     #[test]

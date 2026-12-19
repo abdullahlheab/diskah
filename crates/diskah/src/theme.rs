@@ -1,4 +1,3 @@
-use std::path::PathBuf;
 use std::sync::Arc;
 
 use diskah_core::Kind;
@@ -123,7 +122,7 @@ pub fn modal(ctx: &egui::Context, name: &'static str) -> Modal {
 }
 
 pub fn install(ctx: &egui::Context) {
-    if let Some(fonts) = windows_fonts() {
+    if let Some(fonts) = system_fonts() {
         ctx.set_fonts(fonts);
     }
     ctx.style_mut_of(Theme::Light, |style| apply(style, &LIGHT));
@@ -182,14 +181,13 @@ fn set_widgets(visuals: &mut Visuals, palette: &Palette) {
     widgets.active.bg_stroke.color = palette.accent;
 }
 
-/// Segoe UI, so text looks like the rest of Windows. egui's own fonts stay
-/// behind it for symbols it lacks.
-fn windows_fonts() -> Option<FontDefinitions> {
-    let windows = PathBuf::from(std::env::var_os("SystemRoot")?);
-    let bytes = std::fs::read(windows.join(r"Fonts\segoeui.ttf")).ok()?;
+/// The font of the system, if it has one. egui's own fonts stay behind it for
+/// symbols it lacks.
+fn system_fonts() -> Option<FontDefinitions> {
+    let bytes = std::fs::read(crate::sys::font()?).ok()?;
     let mut fonts = FontDefinitions::default();
-    fonts.font_data.insert("Segoe UI".to_owned(), Arc::new(FontData::from_owned(bytes)));
-    fonts.families.entry(FontFamily::Proportional).or_default().insert(0, "Segoe UI".to_owned());
+    fonts.font_data.insert("system".to_owned(), Arc::new(FontData::from_owned(bytes)));
+    fonts.families.entry(FontFamily::Proportional).or_default().insert(0, "system".to_owned());
     Some(fonts)
 }
 

@@ -60,7 +60,8 @@ impl Kind {
             "exe" | "dll" | "sys" | "msi" | "msix" | "appx" | "msixbundle" | "appxbundle"
             | "msp" | "msu" | "ocx" | "drv" | "efi" | "mui" | "winmd" | "so" | "dylib" | "node"
             | "pyd" | "lib" | "a" | "o" | "obj" | "pdb" | "rlib" | "rmeta" | "jar" | "class"
-            | "apk" | "aab" | "wasm" | "deb" | "rpm" | "appimage"
+            | "apk" | "aab" | "wasm" | "deb" | "rpm" | "appimage" | "pkg" | "snap" | "flatpak"
+            | "ko" | "kext"
             // Game data
             | "pak" | "ucas" | "utoc" | "vpk" | "assets" | "ress" | "bundle" | "unity3d"
             | "bdt" | "cpk" | "mpq" | "pk3" | "pk4" | "tfc" | "pck" | "bsa" | "ba2" | "rpf" | "forge" | "wad" | "upk" | "uasset" | "gcf" => {
@@ -69,7 +70,7 @@ impl Kind {
 
             "zip" | "7z" | "rar" | "tar" | "gz" | "tgz" | "xz" | "bz2" | "zst" | "lz4" | "br"
             | "cab" | "wim" | "esd" | "iso" | "img" | "vhd" | "vhdx" | "avhdx" | "vmdk" | "vdi"
-            | "qcow2" | "dmg" | "bak" | "tib" | "tibx" | "mrimg" | "gho" | "swm" => Kind::Archives,
+            | "qcow" | "qcow2" | "dmg" | "xip" | "sparseimage" | "bak" | "tib" | "tibx" | "mrimg" | "gho" | "swm" => Kind::Archives,
 
             _ => Kind::Other,
         }

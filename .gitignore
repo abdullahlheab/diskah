@@ -3,5 +3,4 @@
 .vscode/
 .idea/
 .claude/
-/installer/output
-/installer/old
+/output

@@ -9,8 +9,8 @@ use diskah_core::{Progress, ScanError, scan};
 use eframe::egui;
 
 use crate::drives::{self, Drive};
-use crate::hidden;
 use crate::results::Results;
+use crate::sys::hidden;
 use crate::task::Task;
 
 #[derive(Default)]

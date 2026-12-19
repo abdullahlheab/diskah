@@ -13,9 +13,9 @@ use eframe::egui::{Theme, UiBuilder, pos2};
 use egui_kittest::Harness;
 use egui_kittest::kittest::Queryable;
 
-use crate::hidden;
 use crate::results::Results;
 use crate::settings::Settings;
+use crate::sys::hidden;
 use crate::theme;
 
 const GB: f64 = 1e9;

@@ -170,10 +170,12 @@ fn drive_card(ui: &mut Ui, drive: &Drive, scan: Option<&State>) -> bool {
     // A separate Ui, since this space is already taken by the card itself.
     let mut card = ui.new_child(UiBuilder::new().max_rect(inner));
     card.horizontal(|ui| {
-        ui.strong(title);
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             let free = format!("{} free of {}", format_size(drive.free), format_size(drive.total));
             ui.label(RichText::new(free).color(palette.ink_soft));
+            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                ui.add(egui::Label::new(RichText::new(title).strong()).truncate());
+            });
         });
     });
     let share = if drive.total == 0 { 0.0 } else { drive.used() as f32 / drive.total as f32 };

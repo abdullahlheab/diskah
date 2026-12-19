@@ -11,7 +11,7 @@ use eframe::egui::{
     Response, Sense, Stroke, StrokeKind, Ui, vec2,
 };
 
-use crate::hidden;
+use crate::sys::hidden;
 use crate::theme::{self, Palette};
 
 /// Files to stand out while the rest fades.

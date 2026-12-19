@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=diskah
+GenericName=Disk usage
+Comment=See what is taking up space on your drives
+Exec=diskah %f
+Icon=diskah
+Terminal=false
+Categories=Utility;System;Filesystem;
+Keywords=disk;drive;space;storage;usage;treemap;clean;
+MimeType=inode/directory;
+StartupWMClass=diskah

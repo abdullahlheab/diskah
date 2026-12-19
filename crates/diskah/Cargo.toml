@@ -13,12 +13,14 @@ eframe = { version = "0.38", features = ["persistence"] }
 egui_extras = "0.38"
 rfd = "0.18"
 serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.11"
+
+[target.'cfg(windows)'.dependencies]
 windows = { version = "0.62", features = [
     "ApplicationModel",
-    "Data_Json",
     "Foundation_Collections",
     "Management_Deployment",
-    "Security_Cryptography_Core",
     "Storage_Streams",
     "Web_Http_Filters",
     "Web_Http_Headers",
@@ -31,6 +33,22 @@ windows = { version = "0.62", features = [
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_Shell",
     "Win32_UI_Shell_Common",
+] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+ureq = { version = "3.6", default-features = false, features = ["rustls", "platform-verifier"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+zbus = { version = "5", default-features = false, features = ["async-io", "blocking-api"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2-foundation = { version = "0.3", default-features = false, features = [
+    "std",
+    "NSError",
+    "NSFileManager",
+    "NSString",
+    "NSURL",
 ] }
 
 [build-dependencies]

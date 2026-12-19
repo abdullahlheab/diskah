@@ -2,34 +2,24 @@
 //!
 //! The only part of the app that uses the internet, and only when asked to.
 
-use std::path::PathBuf;
-use std::process::Command;
+use std::mem;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
-use std::{fs, io, mem};
 
 use diskah_core::format_size;
-use eframe::egui::{Align, Layout, RichText, Ui};
-use windows::Data::Json::JsonObject;
-use windows::Foundation::Uri;
-use windows::Security::Cryptography::Core::{HashAlgorithmNames, HashAlgorithmProvider};
-use windows::Security::Cryptography::CryptographicBuffer;
-use windows::Storage::Streams::{Buffer, DataReader, InputStreamOptions};
-use windows::Web::Http::Filters::{
-    HttpBaseProtocolFilter, HttpCacheReadBehavior, HttpCacheWriteBehavior,
-};
-use windows::Web::Http::{HttpClient, HttpCompletionOption, HttpStatusCode};
-use windows::core::{HSTRING, h};
+use eframe::egui::{Align, Layout, OpenUrl, RichText, Ui};
+use serde::Deserialize;
+use sha2::{Digest, Sha256};
 
 use crate::home::usage_bar;
+use crate::sys::update::{INSTALLER, obstacle};
+pub use crate::sys::update::{clean_up, install};
 use crate::task::Task;
 use crate::theme;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 const LATEST: &str = "https://api.github.com/repos/abdullahlheab/diskah/releases/latest";
-/// What the release workflow calls the installer.
-const INSTALLER: &str = "diskah-setup.exe";
 /// Far more than an answer about a release takes.
 const MAX_ANSWER: u64 = 4 << 20;
 
@@ -61,7 +51,11 @@ enum State {
         done: Arc<AtomicU64>,
         task: Task<Result<Vec<u8>, String>>,
     },
-    Downloaded(Vec<u8>),
+    Downloaded {
+        installer: Vec<u8>,
+        /// Whether that has been on the screen, which installing holds up.
+        shown: bool,
+    },
     Failed(String),
 }
 
@@ -69,11 +63,13 @@ enum State {
 pub struct Updates {
     source: String,
     state: State,
+    /// Why this copy of diskah cannot replace itself, if so.
+    obstacle: Option<&'static str>,
 }
 
 impl Default for Updates {
     fn default() -> Self {
-        Self { source: LATEST.to_owned(), state: State::Idle }
+        Self { source: LATEST.to_owned(), state: State::Idle, obstacle: obstacle() }
     }
 }
 
@@ -89,7 +85,14 @@ impl Updates {
                 State::Idle | State::Newest | State::Failed(_) => {
                     clicked = ui.button("Check for updates").clicked();
                 }
-                State::Available(_) => clicked = ui.button("Update and restart").clicked(),
+                State::Available(release) => match self.obstacle {
+                    None => clicked = ui.button("Update and restart").clicked(),
+                    Some(obstacle) => {
+                        if ui.button("Download").on_hover_text(obstacle).clicked() {
+                            ui.ctx().open_url(OpenUrl::new_tab(&release.page));
+                        }
+                    }
+                },
                 State::Checking(_) => {
                     ui.spinner();
                 }
@@ -99,7 +102,7 @@ impl Updates {
                     usage_bar(ui, share, 6.0);
                     ui.ctx().request_repaint_after(Duration::from_millis(50));
                 }
-                State::Downloaded(_) => {}
+                State::Downloaded { .. } => {}
             });
         });
 
@@ -124,8 +127,9 @@ impl Updates {
                 let size = format_size(release.size);
                 ui.label(soft(format!("Downloading, {done} of {size}. Closing this stops it.")));
             }
-            State::Downloaded(_) => {
+            State::Downloaded { .. } => {
                 ui.label(soft("Restarting…".to_owned()));
+                ui.ctx().request_repaint();
             }
             State::Failed(error) => {
                 ui.label(RichText::new(error).small().color(palette.danger));
@@ -149,14 +153,18 @@ impl Updates {
     }
 
     fn pick_up(&mut self) {
-        let next = match &self.state {
+        let next = match &mut self.state {
+            State::Downloaded { shown, .. } => {
+                *shown = true;
+                None
+            }
             State::Checking(task) => task.poll().map(|found| match found {
                 Ok(Some(release)) => State::Available(release),
                 Ok(None) => State::Newest,
                 Err(error) => State::Failed(error),
             }),
             State::Downloading { task, .. } => task.poll().map(|installer| match installer {
-                Ok(installer) => State::Downloaded(installer),
+                Ok(installer) => State::Downloaded { installer, shown: false },
                 Err(error) => State::Failed(error),
             }),
             _ => None,
@@ -166,10 +174,10 @@ impl Updates {
         }
     }
 
-    /// The installer, once, as soon as it is there.
+    /// The installer, once, as soon as it is there and the user can see that.
     pub fn take_installer(&mut self) -> Option<Vec<u8>> {
         match mem::take(&mut self.state) {
-            State::Downloaded(installer) => Some(installer),
+            State::Downloaded { installer, shown: true } => Some(installer),
             other => {
                 self.state = other;
                 None
@@ -186,41 +194,15 @@ impl Updates {
     pub fn closed(&mut self) {
         self.state = match mem::take(&mut self.state) {
             State::Downloading { release, .. } => State::Available(release),
-            State::Newest | State::Failed(_) | State::Downloaded(_) => State::Idle,
+            State::Newest | State::Failed(_) | State::Downloaded { .. } => State::Idle,
             other => other,
         };
     }
 }
 
-/// Starts the installer, which waits for the app to close and then opens the
-/// new version. Returns once it is running.
-pub fn install(installer: &[u8]) -> Result<(), String> {
-    let start = || -> io::Result<()> {
-        clean_up();
-        let folder = download_folder();
-        fs::create_dir(&folder)?;
-        let path = folder.join(INSTALLER);
-        fs::write(&path, installer)?;
-        // Shows how far it is, but asks nothing. `/relaunch` is our own.
-        let quiet = ["/SP-", "/SILENT", "/NORESTART", "/CLOSEAPPLICATIONS", "/relaunch=1"];
-        Command::new(path).args(quiet).spawn().map(drop)
-    };
-    start().map_err(|error| format!("The update could not be started: {error}"))
-}
-
-/// Deletes the installer a previous update has left behind.
-pub fn clean_up() {
-    let _ = fs::remove_dir_all(download_folder());
-}
-
-fn download_folder() -> PathBuf {
-    std::env::temp_dir().join("diskah-update")
-}
-
 /// The latest release, if it is newer than `current`.
 fn newer(source: &str, current: &str) -> Result<Option<Release>, String> {
     let answer = get(source, MAX_ANSWER, |_| {})?;
-    let answer = String::from_utf8(answer).map_err(|_| UNREADABLE)?;
     let release = read_release(&answer).ok_or(UNREADABLE)?;
     Ok(Some(release).filter(|release| Some(release.version) > version(current)))
 }
@@ -228,7 +210,7 @@ fn newer(source: &str, current: &str) -> Result<Option<Release>, String> {
 fn download(release: &Release, done: &AtomicU64) -> Result<Vec<u8>, String> {
     let installer = get(&release.installer, release.size, |n| done.store(n, Ordering::Relaxed))?;
     let intact = installer.len() as u64 == release.size
-        && sha256(&installer).is_ok_and(|hash| hash.eq_ignore_ascii_case(&release.sha256));
+        && sha256(&installer).eq_ignore_ascii_case(&release.sha256);
     if intact {
         Ok(installer)
     } else {
@@ -243,75 +225,51 @@ fn version(text: &str) -> Option<Version> {
     parts.next().is_none().then_some(version)
 }
 
-fn read_release(answer: &str) -> Option<Release> {
-    let release = JsonObject::Parse(&answer.into()).ok()?;
-    let assets = release.GetNamedArray(h!("assets")).ok()?;
-    let installer = (0..assets.Size().ok()?)
-        .filter_map(|i| assets.GetObjectAt(i).ok())
-        .find(|asset| asset.GetNamedString(h!("name")).is_ok_and(|name| name == INSTALLER))?;
-    let text = |object: &JsonObject, name: &HSTRING| {
-        object.GetNamedString(name).ok().map(|text| text.to_string_lossy())
-    };
+/// What GitHub says about a release, as far as it matters here.
+#[derive(Deserialize)]
+struct Answer {
+    tag_name: String,
+    html_url: String,
+    assets: Vec<Asset>,
+}
+
+#[derive(Deserialize)]
+struct Asset {
+    name: String,
+    size: u64,
+    digest: Option<String>,
+    browser_download_url: Option<String>,
+}
+
+fn read_release(answer: &[u8]) -> Option<Release> {
+    let answer: Answer = serde_json::from_slice(answer).ok()?;
+    let installer = answer.assets.into_iter().find(|asset| asset.name == INSTALLER)?;
     Some(Release {
-        version: version(&text(&release, h!("tag_name"))?)?,
-        page: text(&release, h!("html_url"))?,
-        installer: text(&installer, h!("browser_download_url"))?,
-        size: installer.GetNamedNumber(h!("size")).ok()? as u64,
-        sha256: text(&installer, h!("digest"))?.strip_prefix("sha256:")?.to_owned(),
+        version: version(&answer.tag_name)?,
+        page: answer.html_url,
+        installer: installer.browser_download_url?,
+        size: installer.size,
+        sha256: installer.digest?.strip_prefix("sha256:")?.to_owned(),
     })
 }
 
-fn sha256(data: &[u8]) -> windows::core::Result<String> {
-    let hash = HashAlgorithmProvider::OpenAlgorithm(&HashAlgorithmNames::Sha256()?)?
-        .HashData(&CryptographicBuffer::CreateFromByteArray(data)?)?;
-    Ok(CryptographicBuffer::EncodeToHexString(&hash)?.to_string_lossy())
+fn sha256(data: &[u8]) -> String {
+    Sha256::digest(data).iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
-/// Fetches `url` using the connection and proxy settings of Windows. Stops
-/// after `limit` bytes, and tells `progress` how many have arrived so far.
+/// Fetches `url`. Stops after `limit` bytes, and tells `progress` how many
+/// have arrived so far.
 fn get(url: &str, limit: u64, progress: impl Fn(u64)) -> Result<Vec<u8>, String> {
-    const CHUNK: u32 = 64 << 10;
-    let fetch = || -> windows::core::Result<(HttpStatusCode, Vec<u8>)> {
-        let filter = HttpBaseProtocolFilter::new()?;
-        filter.SetAllowUI(false)?;
-        let cache = filter.CacheControl()?;
-        cache.SetReadBehavior(HttpCacheReadBehavior::NoCache)?;
-        cache.SetWriteBehavior(HttpCacheWriteBehavior::NoCache)?;
-        let client = HttpClient::Create(&filter)?;
-        // GitHub turns away programs that do not say what they are.
-        let name = HSTRING::from(format!("diskah/{VERSION}"));
-        client.DefaultRequestHeaders()?.UserAgent()?.ParseAdd(&name)?;
-
-        let url = Uri::CreateUri(&url.into())?;
-        let response =
-            client.GetWithOptionAsync(&url, HttpCompletionOption::ResponseHeadersRead)?.join()?;
-        let status = response.StatusCode()?;
-        let mut data = Vec::new();
-        if status != HttpStatusCode::Ok {
-            return Ok((status, data));
-        }
-        let body = response.Content()?.ReadAsInputStreamAsync()?.join()?;
-        let buffer = Buffer::Create(CHUNK)?;
-        while data.len() as u64 <= limit {
-            let chunk = body.ReadAsync(&buffer, CHUNK, InputStreamOptions::Partial)?.join()?;
-            let (start, length) = (data.len(), chunk.Length()? as usize);
-            if length == 0 {
-                break;
-            }
-            data.resize(start + length, 0);
-            DataReader::FromBuffer(&chunk)?.ReadBytes(&mut data[start..])?;
-            progress(data.len() as u64);
-        }
-        Ok((status, data))
-    };
-    match fetch() {
-        Ok((HttpStatusCode::Ok, data)) => Ok(data),
-        Ok((HttpStatusCode::NotFound, _)) => Err("There is nothing to download yet.".to_owned()),
-        Ok((HttpStatusCode::Forbidden | HttpStatusCode::TooManyRequests, _)) => {
+    // GitHub turns away programs that do not say what they are.
+    let name = format!("diskah/{VERSION}");
+    match crate::sys::update::get(url, &name, limit, progress) {
+        Some((200, data)) => Ok(data),
+        Some((404, _)) => Err("There is nothing to download yet.".to_owned()),
+        Some((403 | 429, _)) => {
             Err("GitHub wants a break. Please try again in an hour.".to_owned())
         }
-        Ok((status, _)) => Err(format!("GitHub answered with error {}.", status.0)),
-        Err(_) => Err("GitHub cannot be reached. Is this computer online?".to_owned()),
+        Some((status, _)) => Err(format!("GitHub answered with error {status}.")),
+        None => Err("GitHub cannot be reached. Is this computer online?".to_owned()),
     }
 }
 
@@ -365,7 +323,7 @@ mod tests {
     }
 
     fn harness(source: String) -> Harness<'static, Updates> {
-        let updates = Updates { source, state: State::Idle };
+        let updates = Updates { source, state: State::Idle, obstacle: None };
         let harness = Harness::builder()
             .with_size([400.0, 100.0])
             .build_ui_state(|ui, updates: &mut Updates| updates.show(ui), updates);
@@ -398,7 +356,7 @@ mod tests {
 
     #[test]
     fn a_newer_version_is_found_and_downloaded() {
-        let mut harness = harness(serve("99.1.0", &sha256(CONTENT).unwrap()));
+        let mut harness = harness(serve("99.1.0", &sha256(CONTENT)));
         harness.run_steps(2);
         assert!(harness.query_by_label_contains(VERSION).is_some());
         harness.get_by_label("Check for updates").click();
@@ -406,8 +364,24 @@ mod tests {
         assert_eq!(harness.state_mut().take_installer(), None);
         harness.get_by_label("Update and restart").click();
         wait(&mut harness, "Restarting");
+        assert_eq!(harness.state_mut().take_installer(), None, "that was not on screen yet");
+        harness.step();
         assert_eq!(harness.state_mut().take_installer().as_deref(), Some(CONTENT));
         assert_eq!(harness.state_mut().take_installer(), None);
+    }
+
+    #[test]
+    fn a_copy_that_cannot_replace_itself_leads_to_the_download() {
+        let mut harness = harness(serve("99.1.0", &sha256(CONTENT)));
+        harness.state_mut().obstacle = Some("Move it first.");
+        harness.get_by_label("Check for updates").click();
+        wait(&mut harness, "Version 99.1.0 is available");
+        assert!(harness.query_by_label("Update and restart").is_none());
+        harness.get_by_label("Download").click();
+        harness.step();
+        let commands = &harness.output().platform_output.commands;
+        let opens = |command: &egui::OutputCommand| matches!(command, egui::OutputCommand::OpenUrl(open) if open.url.ends_with("/page"));
+        assert!(commands.iter().any(opens), "{commands:?}");
     }
 
     #[test]
@@ -432,7 +406,7 @@ mod tests {
 
     #[test]
     fn closing_the_settings_stops_the_update() {
-        let mut harness = harness(serve("99.1.0", &sha256(CONTENT).unwrap()));
+        let mut harness = harness(serve("99.1.0", &sha256(CONTENT)));
         harness.get_by_label("Check for updates").click();
         wait(&mut harness, "is available");
         harness.get_by_label("Update and restart").click();
@@ -458,8 +432,25 @@ mod tests {
     #[test]
     fn odd_answers_are_refused() {
         for answer in ["", "[]", "{}", r#"{"tag_name": "v1.0.0", "html_url": "", "assets": []}"#] {
-            assert_eq!(read_release(answer), None, "{answer}");
+            assert_eq!(read_release(answer.as_bytes()), None, "{answer}");
         }
+    }
+
+    /// From GitHub's website, since asking for a release is limited to some
+    /// times an hour, and build servers share that.
+    #[test]
+    #[ignore = "downloads a few megabytes from GitHub"]
+    fn a_large_file_arrives_in_one_piece() {
+        let address = "https://github.com/abdullahlheab/diskah/releases/download/v0.2.0";
+        let arrived = AtomicU64::new(0);
+        let file = get(&format!("{address}/diskah-setup.exe"), 100 << 20, |count| {
+            assert!(arrived.swap(count, Ordering::Relaxed) < count);
+        })
+        .unwrap();
+        assert!(file.starts_with(b"MZ") && file.len() > 1 << 20);
+        assert_eq!(arrived.into_inner(), file.len() as u64);
+        let missing = get(&format!("{address}/missing"), 100, |_| {});
+        assert_eq!(missing, Err("There is nothing to download yet.".to_owned()));
     }
 
     #[test]
@@ -469,16 +460,24 @@ mod tests {
         println!("{release:?}");
         let done = AtomicU64::new(0);
         let installer = download(&release, &done).unwrap();
-        assert!(installer.starts_with(b"MZ"));
+        let is_right = match INSTALLER.rsplit_once('.').unwrap().1 {
+            "exe" => installer.starts_with(b"MZ"),
+            "AppImage" => {
+                installer.starts_with(b"\x7fELF") && installer[8..].starts_with(b"AI\x02")
+            }
+            "dmg" => installer[installer.len() - 512..].starts_with(b"koly"),
+            other => panic!("what is .{other}?"),
+        };
+        assert!(is_right);
         assert_eq!(done.into_inner(), release.size);
     }
 
-    /// Part of `installer/test.ps1`, which checks what happens next.
+    /// Part of the tests in `installer`, which check what happens next.
     #[test]
     #[ignore = "installs diskah on this computer"]
     fn run_the_installer_like_an_update() {
         let path = std::env::var_os("DISKAH_SETUP").expect("DISKAH_SETUP is the installer's path");
-        install(&fs::read(path).unwrap()).unwrap();
+        install(&std::fs::read(path).unwrap()).unwrap();
     }
 
     #[test]
@@ -488,17 +487,17 @@ mod tests {
                 |ui, (updates, height): &mut (Updates, f32)| {
                     *height = ui.scope(|ui| updates.show(ui)).response.rect.height();
                 },
-                (Updates { source: String::new(), state }, 0.0),
+                (Updates { source: String::new(), state, obstacle: None }, 0.0),
             );
             theme::install(&harness.ctx);
             harness.run_steps(3);
             harness.state().1
         };
-        let release = read_release(&format!(
+        let answer = format!(
             r#"{{"tag_name": "v99.1.0", "html_url": "x", "assets": [{{"name": "{INSTALLER}",
                 "size": 5000000, "digest": "sha256:00", "browser_download_url": "x"}}]}}"#
-        ))
-        .unwrap();
+        );
+        let release = read_release(answer.as_bytes()).unwrap();
         let idle = height(State::Idle);
         let ctx = egui::Context::default();
         let task = Task::spawn(&ctx, || {

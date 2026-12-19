@@ -10,27 +10,38 @@ on:
 permissions:
   contents: read
 
+env:
+  CARGO_TERM_COLOR: always
+
 jobs:
-  build:
-    name: Build and test the installer
+  version:
+    name: Check the version
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.read.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+      - id: read
+        run: |
+          version=$(cargo metadata --no-deps --format-version 1 |
+            jq -r '.packages[] | select(.name == "diskah").version')
+          if [ "$GITHUB_REF_TYPE" = tag ] && [ "$GITHUB_REF_NAME" != "v$version" ]; then
+            echo "The tag is $GITHUB_REF_NAME, but Cargo.toml says $version"
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+  windows:
+    name: Windows
+    needs: version
     runs-on: windows-latest
     env:
-      CARGO_TERM_COLOR: always
       # Otherwise it would need the Visual C++ runtime, which not every computer has.
       RUSTFLAGS: -C target-feature=+crt-static
+      VERSION: ${{ needs.version.outputs.version }}
     steps:
       - uses: actions/checkout@v7
       - run: rustup update stable && rustup default stable
-
-      - name: Check the version
-        run: |
-          $packages = (cargo metadata --no-deps --format-version 1 | ConvertFrom-Json).packages
-          $version = ($packages | Where-Object name -eq diskah).version
-          if ($env:GITHUB_REF_TYPE -eq 'tag' -and $env:GITHUB_REF_NAME -ne "v$version") {
-            throw "The tag is $env:GITHUB_REF_NAME, but Cargo.toml says $version"
-          }
-          "VERSION=$version" >> $env:GITHUB_ENV
-
       - run: cargo test --workspace --locked
       - run: cargo build --release --locked
 
@@ -38,26 +49,101 @@ jobs:
         run: |
           $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
           $program = "/DProgram=$PWD\target\release\diskah.exe"
-          foreach ($build in @($env:VERSION, 'output'), @('0.0.1', 'old')) {
-            & $iscc /Qp "/DVersion=$($build[0])" $program "/O$PWD\installer\$($build[1])" installer\diskah.iss
+          foreach ($build in @($env:VERSION, 'new'), @('0.0.1', 'old')) {
+            & $iscc /Qp "/DVersion=$($build[0])" $program "/O$PWD\output\$($build[1])" installer\windows\diskah.iss
             if ($LASTEXITCODE) { exit $LASTEXITCODE }
           }
 
       - name: Install, update and uninstall
         timeout-minutes: 10
         run: >
-          ./installer/test.ps1 -Old installer\old\diskah-setup.exe -OldVersion 0.0.1
-          -New installer\output\diskah-setup.exe -NewVersion $env:VERSION
+          ./installer/windows/test.ps1 -Old output\old\diskah-setup.exe -OldVersion 0.0.1
+          -New output\new\diskah-setup.exe -NewVersion $env:VERSION
 
       - uses: actions/upload-artifact@v7
         with:
-          name: diskah-setup
-          path: installer/output/diskah-setup.exe
+          name: download-windows
+          path: output/new/diskah-setup.exe
+          if-no-files-found: error
+
+  mac:
+    name: macOS
+    needs: version
+    runs-on: macos-latest
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "11.0"
+      VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup update stable && rustup default stable
+      - run: rustup target add aarch64-apple-darwin x86_64-apple-darwin
+      - run: cargo test --workspace --locked
+      - name: Build for both kinds of Mac
+        run: |
+          cargo build --release --locked --target aarch64-apple-darwin --target x86_64-apple-darwin
+          lipo -create -output target/diskah target/{aarch64,x86_64}-apple-darwin/release/diskah
+
+      - name: Make the disk image, and one that claims to be older to update from
+        run: |
+          installer/mac/build.sh "$VERSION" target/diskah output/new/diskah-mac.dmg
+          installer/mac/build.sh 0.0.1 target/diskah output/old/diskah-mac.dmg
+
+      - name: Install and update
+        timeout-minutes: 10
+        run: >
+          installer/mac/test.sh output/old/diskah-mac.dmg output/new/diskah-mac.dmg
+          "$VERSION" output/pictures
+
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: pictures-mac
+          path: output/pictures
+      - uses: actions/upload-artifact@v7
+        with:
+          name: download-mac
+          path: output/new/diskah-mac.dmg
+          if-no-files-found: error
+
+  linux:
+    name: Linux
+    needs: version
+    # What is built here also runs on all newer systems, but not on older ones.
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup update stable && rustup default stable
+      - run: cargo test --workspace --locked
+      - run: cargo build --release --locked
+
+      - name: Get what is needed to pack it, and to run it without a screen
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends squashfs-tools fuse3 \
+            xvfb xdotool imagemagick mesa-vulkan-drivers libgl1-mesa-dri libegl1 \
+            libxkbcommon-x11-0 libxcursor1 libxi6 libxrandr2
+      - run: installer/linux/build.sh target/release/diskah output/new/diskah-linux-x86_64.AppImage
+
+      - name: Run and update
+        timeout-minutes: 10
+        run: >
+          xvfb-run --auto-servernum --server-args="-screen 0 1280x800x24"
+          installer/linux/test.sh output/new/diskah-linux-x86_64.AppImage output/pictures
+
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: pictures-linux
+          path: output/pictures
+      - uses: actions/upload-artifact@v7
+        with:
+          name: download-linux
+          path: output/new/diskah-linux-x86_64.AppImage
           if-no-files-found: error
 
   publish:
     name: Publish
-    needs: build
+    needs: [windows, mac, linux]
     if: github.ref_type == 'tag'
     runs-on: ubuntu-latest
     permissions:
@@ -66,12 +152,16 @@ jobs:
       - uses: actions/checkout@v7
       - uses: actions/download-artifact@v8
         with:
-          name: diskah-setup
+          pattern: download-*
+          merge-multiple: true
+          path: downloads
       - name: Publish with the tag's message as release notes
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           # The checkout above leaves out the message.
           git fetch --force origin "refs/tags/$GITHUB_REF_NAME:refs/tags/$GITHUB_REF_NAME"
-          gh release create "$GITHUB_REF_NAME" diskah-setup.exe --verify-tag \
-            --title "diskah ${GITHUB_REF_NAME#v}" --notes-from-tag
+          # Copies of diskah out there look for exactly these names.
+          gh release create "$GITHUB_REF_NAME" --verify-tag \
+            --title "diskah ${GITHUB_REF_NAME#v}" --notes-from-tag \
+            downloads/{diskah-setup.exe,diskah-mac.dmg,diskah-linux-x86_64.AppImage}

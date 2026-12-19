@@ -6,6 +6,8 @@
 
 mod format;
 mod kind;
+#[cfg(target_os = "linux")]
+pub mod mounts;
 mod scan;
 mod sys;
 mod tree;
