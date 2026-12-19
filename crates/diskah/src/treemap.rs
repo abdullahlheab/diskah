@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use diskah_core::treemap::{Content, Map, Options, Rect as Area, Tile, View};
@@ -43,6 +44,10 @@ pub struct Scene<'a> {
     pub folder: NodeId,
     pub metric: Metric,
     pub selected: Option<NodeId>,
+    /// Several items to be deleted together.
+    pub picked: &'a [NodeId],
+    /// Everything shown is part of a picked folder.
+    pub inside_picked: bool,
     pub highlight: Option<&'a Highlight>,
 }
 
@@ -106,6 +111,8 @@ impl Treemap {
             }
         }
 
+        self.draw_picked(&painter, palette, scene, window);
+
         let moving = response.dragged() && self.zoomed_in();
         if moving {
             ui.set_cursor_icon(CursorIcon::Grabbing);
@@ -148,6 +155,55 @@ impl Treemap {
             response = response.on_hover_ui_at_pointer(|ui| describe(ui, scene, &tile));
         }
         (response, self.target)
+    }
+
+    fn draw_picked(&self, painter: &Painter, palette: &Palette, scene: &Scene<'_>, window: Rect) {
+        let outline = |rect: Rect| {
+            painter.rect_filled(rect, 2.0, palette.accent.gamma_multiply(0.3));
+            painter.rect_stroke(rect, 2.0, Stroke::new(5.0, palette.surface), StrokeKind::Inside);
+            painter.rect_stroke(rect, 2.0, Stroke::new(3.0, palette.accent), StrokeKind::Inside);
+        };
+        if scene.inside_picked {
+            outline(window);
+            return;
+        }
+        if scene.picked.is_empty() {
+            return;
+        }
+        let picked: HashSet<NodeId> = scene.picked.iter().copied().collect();
+        for tile in &self.tiles {
+            if tile.content != Content::Item || !picked.contains(&tile.node) {
+                continue;
+            }
+            let rect = to_screen(tile.rect, window);
+            let visible = rect.intersect(window);
+            if rect.width().min(rect.height()) < 18.0 {
+                // Hollow, to stand out from the filled tiles around it.
+                painter.rect_filled(rect, 1.0, palette.surface);
+                painter.rect_stroke(
+                    rect,
+                    1.0,
+                    Stroke::new(2.0, palette.accent),
+                    StrokeKind::Inside,
+                );
+                continue;
+            }
+            outline(rect);
+            if visible.width() >= 30.0 && visible.height() >= 30.0 {
+                let center = visible.right_bottom() - vec2(14.0, 14.0);
+                painter.circle_filled(center, 10.0, palette.surface);
+                theme::tick(painter, center, 8.0, palette.accent);
+            }
+        }
+    }
+
+    /// Whether `pos` is on the thin frame of a folder, right next to what is in
+    /// it. Nobody aims for that, so it should not count as a click on the folder.
+    pub fn on_frame(&self, tile: &Tile, pos: Pos2, window: Rect) -> bool {
+        let (top, y) = (tile.rect.y, f64::from(pos.y));
+        let on_title = y < top + tile.header
+            || self.stuck_title(tile, window).is_some_and(|title| title.contains(pos));
+        tile.header > 0.0 && !on_title
     }
 
     /// Follows the mouse and lays out what is then in view.
@@ -245,6 +301,11 @@ impl Treemap {
     }
 
     /// The innermost tile, since contents come after their folder.
+    #[cfg(test)]
+    pub fn tiles(&self) -> &[Tile] {
+        &self.tiles
+    }
+
     fn tile_at(&self, pos: Pos2, window: Rect) -> Option<&Tile> {
         let mut tiles = self.tiles.iter().rev();
         let title = |tile: &&Tile| self.stuck_title(tile, window).is_some_and(|r| r.contains(pos));

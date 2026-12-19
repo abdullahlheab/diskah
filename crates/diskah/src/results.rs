@@ -1,14 +1,15 @@
 use std::cmp::Reverse;
+use std::collections::HashSet;
 use std::path::PathBuf;
 
-use diskah_core::treemap::View;
+use diskah_core::treemap::{Content, View};
 use diskah_core::{
     Flags, Kind, KindTotal, Kinds, Metric, NodeId, ROOT, Scan, Tree, format_count, format_size,
     totals_by_extension,
 };
 use eframe::egui::{
-    self, Align, Align2, CornerRadius, Key, Label, Layout, Modifiers, Panel, Rect, RichText, Sense,
-    Ui, vec2,
+    self, Align, Align2, CornerRadius, Key, Label, Layout, Modifiers, Panel, Rect, Response,
+    RichText, ScrollArea, Sense, Stroke, Ui, vec2,
 };
 use egui_extras::{Column, TableBuilder};
 
@@ -16,6 +17,7 @@ use crate::app::top_bar;
 use crate::delete::{self, Method, Owner};
 use crate::hidden;
 use crate::home::usage_bar;
+use crate::picked::{Added, CtrlTap, Keys, Picked, Undone};
 use crate::settings::{Deleting, Settings};
 use crate::shell;
 use crate::task::Task;
@@ -35,13 +37,22 @@ pub enum Exit {
 /// Something the user asked for, from a button, key, click or menu.
 enum Action {
     Select(NodeId),
+    /// Add to the items to delete together.
+    Pick(NodeId),
+    TakeOut(NodeId),
+    Undo,
+    Clear,
+    StopPicking,
+    DoubleClick(NodeId),
     Enter(NodeId),
     Up,
     Open(NodeId),
     Reveal(NodeId),
     CopyPath(NodeId),
-    AskToDelete(NodeId, Method),
-    Delete(NodeId, Method),
+    AskToDelete(Vec<NodeId>, Method),
+    /// What the question was about.
+    Delete,
+    Tell(String),
     Leave(Exit),
 }
 
@@ -54,16 +65,22 @@ enum Tab {
 
 /// A question waiting for an answer before anything is deleted.
 struct Question {
-    id: NodeId,
+    /// Largest first.
+    items: Vec<NodeId>,
+    /// Shows what was picked, to take things out again. Otherwise it is about
+    /// one item.
+    list: bool,
     method: Method,
     /// Ticked by hand before a permanent deletion.
     understood: bool,
+    /// Any of it is also on OneDrive.
+    synced: bool,
 }
 
 struct Running {
-    id: NodeId,
+    items: Vec<NodeId>,
     method: Method,
-    task: Task<Result<(), String>>,
+    task: Task<Vec<Result<(), String>>>,
 }
 
 /// The finished scan: a table on the left and the treemap on the right.
@@ -73,8 +90,14 @@ pub struct Results {
     /// Counts changes to the tree, to know when cached lists are outdated.
     revision: u32,
     folder: NodeId,
+    /// The item that keys apply to. None while several are being picked.
     selected: Option<NodeId>,
-    scroll_to_selected: bool,
+    /// Whether `selected` was chosen by the user, and not by moving around.
+    chosen: bool,
+    picked: Picked,
+    ctrl: CtrlTap,
+    /// Bring the row of this item into view.
+    scroll_to: Option<NodeId>,
     highlight: Option<Highlight>,
     tab: Tab,
     lists: Lists,
@@ -102,7 +125,10 @@ impl Results {
             revision: 0,
             folder: ROOT,
             selected: None,
-            scroll_to_selected: false,
+            chosen: false,
+            picked: Picked::default(),
+            ctrl: CtrlTap::default(),
+            scroll_to: None,
             highlight: None,
             tab: Tab::Contents,
             lists: Lists::default(),
@@ -121,64 +147,208 @@ impl Results {
         self.finish_deletion();
         self.refresh_lists(settings.metric);
 
+        let keys = ui.input(|i| self.ctrl.update(i));
         let mut actions = Vec::new();
-        if self.question.is_none() && self.running.is_none() {
-            self.keyboard(ui, settings, &mut actions);
+        if self.running.is_some() {
+            self.ctrl.ignore();
+        } else if let Some(question) = &self.question {
+            self.ctrl.ignore();
+            if question.list {
+                actions.extend((0..keys.undo).map(|_| Action::Undo));
+            }
+        } else {
+            self.keyboard(ui, settings, keys, &mut actions);
         }
         self.navigation(ui, settings, &mut actions);
-        self.status(ui);
+        self.bottom_bar(ui, settings, &mut actions);
         self.table_panel(ui, settings, &mut actions);
         self.treemap_panel(ui, settings, &mut actions);
         self.deletion_dialog(ui, settings, &mut actions);
 
         let mut exit = None;
         for action in actions {
-            exit = self.perform(ui.ctx(), action).or(exit);
+            exit = self.perform(ui.ctx(), settings, action).or(exit);
         }
         exit
     }
 
-    fn perform(&mut self, ctx: &egui::Context, action: Action) -> Option<Exit> {
+    fn perform(
+        &mut self,
+        ctx: &egui::Context,
+        settings: &Settings,
+        action: Action,
+    ) -> Option<Exit> {
         let tree = &self.scan.tree;
         match action {
             Action::Select(id) => {
-                self.selected = Some(id);
+                (self.selected, self.chosen) = (Some(id), true);
                 self.notice = None;
+            }
+            Action::Pick(id) => self.pick(settings, id),
+            Action::TakeOut(id) => {
+                self.notice = None;
+                self.picked.take_out(id);
+                self.picked_changed(settings);
+            }
+            Action::Undo => {
+                if let Some(undone) = self.picked.undo() {
+                    self.notice = Some((self.describe_undo(&undone), false));
+                    (self.selected, self.chosen) = (None, false);
+                    self.picked_changed(settings);
+                }
+            }
+            Action::Clear => {
+                self.picked.clear();
+                let text = "Cleared the selection. Ctrl+Z brings it back.".to_owned();
+                self.notice = Some((text, false));
+            }
+            Action::StopPicking => {
+                self.picked.turn_off();
+                self.notice = None;
+            }
+            Action::DoubleClick(id) => {
+                if self.picked.is_on() {
+                    if !tree.node(id).is_dir() {
+                        return None;
+                    }
+                    self.picked.was_double_click(id);
+                    self.notice = None;
+                }
+                return self.perform(ctx, settings, Action::Enter(id));
             }
             Action::Enter(id) => {
                 let folder = if tree.node(id).is_dir() { id } else { tree.node(id).parent };
-                self.selected = None;
+                (self.selected, self.chosen) = (None, false);
                 if folder != id {
                     // A file: show it among its neighbours.
-                    self.selected = Some(id);
                     self.tab = Tab::Contents;
-                    self.scroll_to_selected = true;
+                    self.show_item(id);
                 }
                 self.folder = folder;
             }
             Action::Up => {
                 if self.folder != ROOT {
-                    self.selected = Some(self.folder);
-                    self.scroll_to_selected = true;
-                    self.folder = tree.node(self.folder).parent;
+                    let (left, parent) = (self.folder, tree.node(self.folder).parent);
+                    self.show_item(left);
+                    self.folder = parent;
                 }
             }
             Action::Open(id) => self.report(shell::open(&tree.path(id))),
             Action::Reveal(id) => self.report(shell::reveal(&tree.path(id))),
             Action::CopyPath(id) => ctx.copy_text(tree.path(id).display().to_string()),
-            Action::AskToDelete(id, method) => {
+            Action::AskToDelete(items, method) => {
                 self.notice = None;
-                self.question = Some(Question { id, method, understood: false });
+                let list = items.len() > 1;
+                let (understood, synced) = (false, false);
+                self.ask(settings, Question { items, list, method, understood, synced });
             }
-            Action::Delete(id, method) => {
-                let (path, owner) = (tree.path(id), Owner::current());
-                let task = Task::spawn(ctx, move || delete::delete(&path, method, owner));
-                self.question = None;
-                self.running = Some(Running { id, method, task });
+            Action::Delete => {
+                let Question { items, method, .. } = self.question.take()?;
+                let paths: Vec<PathBuf> = items.iter().map(|&id| tree.path(id)).collect();
+                let owner = Owner::current();
+                let task = Task::spawn(ctx, move || delete::delete(&paths, method, owner));
+                self.running = Some(Running { items, method, task });
             }
-            Action::Leave(exit) => return Some(exit),
+            Action::Tell(text) => self.notice = Some((text, false)),
+            Action::Leave(exit) => {
+                // Only scans of whole drives are still there on return.
+                let is_lost = match exit {
+                    Exit::Home => tree.root_path().parent().is_some(),
+                    Exit::Rescan(_) => true,
+                    Exit::OpenSettings => false,
+                };
+                if !is_lost || self.picked.items().is_empty() {
+                    return Some(exit);
+                }
+                let text = "This would lose your selection. Clear it first.".to_owned();
+                self.notice = Some((text, false));
+            }
         }
         None
+    }
+
+    /// Points out where the user just came from or wanted to go.
+    fn show_item(&mut self, id: NodeId) {
+        self.selected = (!self.picked.is_on()).then_some(id);
+        self.chosen = false;
+        self.scroll_to = Some(id);
+    }
+
+    fn name(&self, id: NodeId) -> String {
+        self.scan.tree.name(id).to_string_lossy().into_owned()
+    }
+
+    /// Makes every click add to the selection, starting with what is selected.
+    fn start_picking(&mut self, settings: &Settings) {
+        if settings.deleting == Deleting::Off {
+            let text = "Selecting several items is for deleting them, which is turned off in the \
+                        settings.";
+            self.notice = Some((text.to_owned(), false));
+            return;
+        }
+        self.notice = None;
+        self.picked.turn_on();
+        let chosen = self.selected.take().filter(|_| std::mem::take(&mut self.chosen));
+        if let Some(id) = chosen.filter(|&id| self.refusal(id).is_none()) {
+            self.picked.add(&self.scan.tree, id);
+        }
+    }
+
+    fn pick(&mut self, settings: &Settings, id: NodeId) {
+        let starting = !self.picked.is_on();
+        if starting {
+            self.start_picking(settings);
+            if !self.picked.is_on() {
+                return;
+            }
+        }
+        let name = self.name(id);
+        let text = if let Some(reason) = self.refusal(id) {
+            format!("“{name}” cannot be selected. {reason}")
+        } else {
+            match self.picked.add(&self.scan.tree, id) {
+                Added::Already if !starting => {
+                    format!("“{name}” is already selected. Right-click it to take it out.")
+                }
+                Added::Within(folder) => {
+                    format!("“{name}” is already included in “{}”.", self.name(folder))
+                }
+                Added::Yes | Added::Already => {
+                    self.notice = None;
+                    return;
+                }
+            }
+        };
+        self.notice = Some((text, false));
+    }
+
+    fn describe_undo(&self, undone: &Undone) -> String {
+        match undone {
+            Undone::TookOut(id) => format!("Took “{}” out.", self.name(*id)),
+            Undone::PutBack(items) => match items[..] {
+                [id] => format!("“{}” is selected again.", self.name(id)),
+                _ => format!("{} are selected again.", count_items(items.len())),
+            },
+        }
+    }
+
+    /// Keeps an open question about the picked items up to date.
+    fn picked_changed(&mut self, settings: &Settings) {
+        let Some(mut question) = self.question.take() else { return };
+        // Agreeing to less is included in having agreed to more.
+        question.understood &= self.picked.items().len() <= question.items.len();
+        question.items = self.picked.items().to_vec();
+        self.ask(settings, question);
+    }
+
+    fn ask(&mut self, settings: &Settings, mut question: Question) {
+        if question.items.is_empty() {
+            return;
+        }
+        let tree = &self.scan.tree;
+        question.items.sort_by_key(|&id| Reverse(tree.node(id).weight(settings.metric)));
+        question.synced = question.items.iter().any(|&id| delete::is_synced(&tree.path(id)));
+        self.question = Some(question);
     }
 
     fn report(&mut self, result: std::io::Result<()>) {
@@ -189,38 +359,72 @@ impl Results {
 
     fn finish_deletion(&mut self) {
         let Some(running) = &self.running else { return };
-        let Some(result) = running.task.poll() else { return };
-        let (id, method) = (running.id, running.method);
-        self.running = None;
+        let Some(results) = running.task.poll() else { return };
+        let Some(Running { items, method, .. }) = self.running.take() else { return };
 
-        let tree = &mut self.scan.tree;
-        let name = tree.name(id).to_string_lossy().into_owned();
-        let size = format_size(tree.node(id).allocated);
-        match result {
-            Ok(()) => {
-                if tree.ancestors(self.folder).any(|folder| folder == id) {
-                    self.folder = tree.node(id).parent;
-                }
-                tree.remove(id);
-                self.revision += 1;
-                self.selected = None;
-                let text = match method {
-                    Method::RecycleBin => {
-                        format!("Moved “{name}” to the Recycle Bin. Empty the bin to free {size}.")
+        let (mut gone, mut freed, mut failed) = (Vec::new(), 0, Vec::new());
+        for (id, result) in items.into_iter().zip(results) {
+            let tree = &mut self.scan.tree;
+            match result {
+                Ok(()) => {
+                    if tree.ancestors(self.folder).any(|folder| folder == id) {
+                        self.folder = tree.node(id).parent;
                     }
-                    Method::Permanent => format!("Deleted “{name}” ({size})."),
-                };
-                self.notice = Some((text, false));
-            }
-            Err(error) => {
-                let hint = if tree.node(id).is_dir() && method == Method::Permanent {
-                    " Some of it may be gone already. Rescan to see what is left."
-                } else {
-                    ""
-                };
-                self.notice = Some((format!("Could not delete “{name}”: {error}{hint}"), true));
+                    freed += tree.node(id).allocated;
+                    tree.remove(id);
+                    gone.push(id);
+                }
+                Err(error) => failed.push((id, error)),
             }
         }
+        let text = self.describe_deletion(method, &gone, freed, &failed);
+        self.notice = Some((text, !failed.is_empty()));
+        if !gone.is_empty() {
+            self.revision += 1;
+            (self.selected, self.chosen) = (None, false);
+            self.picked.keep_remaining(&self.scan.tree);
+        }
+    }
+
+    fn describe_deletion(
+        &self,
+        method: Method,
+        gone: &[NodeId],
+        freed: u64,
+        failed: &[(NodeId, String)],
+    ) -> String {
+        let size = format_size(freed);
+        let Some((id, error)) = failed.first() else {
+            let what = match gone {
+                [id] => format!("“{}”", self.name(*id)),
+                _ => count_items(gone.len()),
+            };
+            return match method {
+                Method::RecycleBin => {
+                    format!("Moved {what} to the Recycle Bin. Empty the bin to free {size}.")
+                }
+                Method::Permanent => format!("Deleted {what} ({size})."),
+            };
+        };
+        let mut text = String::new();
+        if !gone.is_empty() {
+            let all = count_items(gone.len() + failed.len());
+            let part = format!("{} of {all}", format_count(gone.len() as u64));
+            text = match method {
+                Method::RecycleBin => format!("Moved {part} to the Recycle Bin. "),
+                Method::Permanent => format!("Deleted {part}. "),
+            };
+        }
+        let others = match failed.len() - 1 {
+            0 => String::new(),
+            more => format!(" and {} more", format_count(more as u64)),
+        };
+        text += &format!("Could not delete “{}”{others}: {error}", self.name(*id));
+        let any_folder = failed.iter().any(|&(id, _)| self.scan.tree.node(id).is_dir());
+        if method == Method::Permanent && any_folder {
+            text += " Some of it may be gone already. Rescan to see what is left.";
+        }
+        text
     }
 
     fn refresh_lists(&mut self, metric: Metric) {
@@ -248,23 +452,28 @@ impl Results {
         self.lists.items.as_ref().map_or(&[], |(_, items)| items)
     }
 
-    /// The row of the selected item, or of the folder it is somewhere in.
-    fn selected_row(&self) -> Option<NodeId> {
+    /// The row of an item, or of the folder it is somewhere in.
+    fn row_of(&self, id: NodeId) -> Option<NodeId> {
         let tree = &self.scan.tree;
-        let selected = self.selected?;
         if self.tab == Tab::LargestFiles {
-            return Some(selected);
+            return Some(id);
         }
-        tree.ancestors(selected).find(|&id| id != ROOT && tree.node(id).parent == self.folder)
+        tree.ancestors(id).find(|&id| id != ROOT && tree.node(id).parent == self.folder)
     }
 
-    fn keyboard(&mut self, ui: &Ui, settings: &Settings, actions: &mut Vec<Action>) {
+    fn keyboard(&mut self, ui: &Ui, settings: &Settings, keys: Keys, actions: &mut Vec<Action>) {
         // Leave keys alone while a menu or the settings are open.
         if egui::Popup::is_any_open(ui.ctx())
             || ui.memory(|memory| memory.top_modal_layer()).is_some()
         {
+            self.ctrl.ignore();
             return;
         }
+        if keys.tapped && !self.picked.is_on() {
+            self.start_picking(settings);
+        }
+        actions.extend((0..keys.undo).map(|_| Action::Undo));
+
         let pressed = |modifiers, key| ui.ctx().input_mut(|i| i.consume_key(modifiers, key));
         if pressed(Modifiers::NONE, Key::Backspace) || pressed(Modifiers::ALT, Key::ArrowLeft) {
             actions.push(Action::Up);
@@ -272,21 +481,16 @@ impl Results {
         if pressed(Modifiers::NONE, Key::F5) {
             actions.push(Action::Leave(Exit::Rescan(self.scan.tree.root_path().to_owned())));
         }
-        if let Some(id) = self.selected {
-            if pressed(Modifiers::SHIFT, Key::Delete) {
-                if settings.deleting == Deleting::RecycleBinAndPermanent
-                    && self.refusal(id).is_none()
-                {
-                    actions.push(Action::AskToDelete(id, Method::Permanent));
-                }
-            } else if pressed(Modifiers::NONE, Key::Delete)
-                && settings.deleting != Deleting::Off
-                && self.refusal(id).is_none()
-            {
-                actions.push(Action::AskToDelete(id, Method::RecycleBin));
-            }
-            if pressed(Modifiers::NONE, Key::Enter) {
-                actions.push(Action::Enter(id));
+        let permanent = pressed(Modifiers::SHIFT, Key::Delete);
+        if permanent || pressed(Modifiers::NONE, Key::Delete) {
+            let method = if permanent { Method::Permanent } else { Method::RecycleBin };
+            let items = match self.selected {
+                Some(id) if self.refusal(id).is_none() => vec![id],
+                Some(_) => Vec::new(),
+                None => self.picked.items().to_vec(),
+            };
+            if methods(settings).contains(&method) && !items.is_empty() {
+                actions.push(Action::AskToDelete(items, method));
             }
         }
         for (key, factor) in [(Key::Plus, 2.0), (Key::Equals, 2.0), (Key::Minus, 0.5)] {
@@ -297,13 +501,27 @@ impl Results {
         if pressed(Modifiers::NONE, Key::Num0) {
             self.treemap.show_all();
         }
+        if self.picked.is_on() {
+            if pressed(Modifiers::NONE, Key::Escape) {
+                actions.push(match self.picked.items().is_empty() {
+                    true => Action::StopPicking,
+                    false => Action::Tell("Still selected. Clear takes everything out.".to_owned()),
+                });
+            }
+            return;
+        }
+        if let Some(id) = self.selected
+            && pressed(Modifiers::NONE, Key::Enter)
+        {
+            actions.push(Action::Enter(id));
+        }
         if self.tab == Tab::FileTypes {
             return;
         }
         let step = i32::from(pressed(Modifiers::NONE, Key::ArrowDown))
             - i32::from(pressed(Modifiers::NONE, Key::ArrowUp));
         if step != 0 && !self.items().is_empty() {
-            let selected = self.selected_row();
+            let selected = self.selected.and_then(|id| self.row_of(id));
             let current = self.items().iter().position(|&id| Some(id) == selected);
             let last = self.items().len() - 1;
             let next = match current {
@@ -311,8 +529,24 @@ impl Results {
                 Some(row) => row.saturating_sub(1),
                 None => 0,
             };
-            actions.push(Action::Select(self.items()[next]));
-            self.scroll_to_selected = true;
+            let next = self.items()[next];
+            actions.push(Action::Select(next));
+            self.scroll_to = Some(next);
+        }
+    }
+
+    /// What a click on a table row or a tile of the map does.
+    fn click(&self, response: &Response, id: NodeId, actions: &mut Vec<Action>) {
+        let picking = self.picked.is_on();
+        if response.double_clicked() {
+            actions.push(Action::DoubleClick(id));
+        } else if response.clicked() && (picking || self.ctrl.clicked_with_ctrl()) {
+            // A third click in a row hits whatever the double-click led to.
+            if !response.triple_clicked() {
+                actions.push(Action::Pick(id));
+            }
+        } else if response.clicked() || response.secondary_clicked() && !picking {
+            actions.push(Action::Select(id));
         }
     }
 
@@ -367,35 +601,105 @@ impl Results {
         actions.extend(left.into_iter().chain(right));
     }
 
-    fn status(&self, ui: &mut Ui) {
+    fn bottom_bar(&self, ui: &mut Ui, settings: &Settings, actions: &mut Vec<Action>) {
         let palette = theme::palette(ui);
-        let frame =
-            egui::Frame::new().fill(palette.surface).inner_margin(egui::Margin::symmetric(12, 6));
+        let picking = self.picked.is_on();
+        let fill = match picking {
+            true => palette.surface.lerp_to_gamma(palette.accent, 0.16),
+            false => palette.surface,
+        };
+        let frame = egui::Frame::new().fill(fill).inner_margin(egui::Margin::symmetric(12, 6));
         Panel::bottom("status").frame(frame).show(ui, |ui| {
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let root = self.scan.tree.node(ROOT);
-                let summary = format!(
-                    "{} files, scanned in {:.1} s",
-                    format_count(root.files.into()),
-                    self.scan.elapsed.as_secs_f32()
-                );
-                ui.label(RichText::new(summary).small().color(palette.ink_soft));
-                self.unreadable_folders(ui);
-                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                    if let Some((text, is_error)) = &self.notice {
-                        let color = if *is_error { palette.danger } else { palette.ink };
-                        ui.add(Label::new(RichText::new(text).color(color)).truncate());
-                    } else if let Some(id) = self.selected {
-                        let tree = &self.scan.tree;
-                        let text = match tree.node(id).is_hidden() {
-                            true => hidden::explain(tree, id).to_owned(),
-                            false => tree.path(id).display().to_string(),
-                        };
-                        ui.add(Label::new(RichText::new(text).color(palette.ink_soft)).truncate());
-                    }
-                });
+            // Always room for buttons, so that nothing moves under the mouse
+            // when they appear.
+            let size = vec2(ui.available_width(), ui.spacing().interact_size.y);
+            ui.allocate_ui_with_layout(size, Layout::right_to_left(Align::Center), |ui| {
+                ui.set_min_size(size);
+                match picking {
+                    true => self.picked_bar(ui, settings, actions),
+                    false => self.status(ui),
+                }
             });
         });
+    }
+
+    /// From right to left.
+    fn status(&self, ui: &mut Ui) {
+        let palette = theme::palette(ui);
+        let root = self.scan.tree.node(ROOT);
+        let summary = format!(
+            "{} files, scanned in {:.1} s",
+            format_count(root.files.into()),
+            self.scan.elapsed.as_secs_f32()
+        );
+        ui.label(RichText::new(summary).small().color(palette.ink_soft));
+        self.unreadable_folders(ui);
+        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+            if let Some((text, is_error)) = &self.notice {
+                let color = if *is_error { palette.danger } else { palette.ink };
+                ui.add(Label::new(RichText::new(text).color(color)).truncate());
+            } else if let Some(id) = self.selected {
+                let tree = &self.scan.tree;
+                let text = match tree.node(id).is_hidden() {
+                    true => hidden::explain(tree, id).to_owned(),
+                    false => tree.path(id).display().to_string(),
+                };
+                ui.add(Label::new(RichText::new(text).color(palette.ink_soft)).truncate());
+            }
+        });
+    }
+
+    /// The count, and what to do with all of it. From right to left.
+    fn picked_bar(&self, ui: &mut Ui, settings: &Settings, actions: &mut Vec<Action>) {
+        let palette = theme::palette(ui);
+        let items = self.picked.items();
+        let allowed = methods(settings);
+        let shown = if allowed.is_empty() { &[Method::RecycleBin] } else { allowed };
+        for &method in shown {
+            let label = RichText::new(delete_label(method, items.len()));
+            let button = match method {
+                Method::RecycleBin => {
+                    let label = label.color(theme::ink_on(palette.accent));
+                    egui::Button::new(label).fill(palette.accent)
+                }
+                Method::Permanent => egui::Button::new(label),
+            };
+            let enabled = !items.is_empty() && !allowed.is_empty();
+            let button = ui.add_enabled(enabled, button).on_disabled_hover_text(match items {
+                [] => "Nothing is selected yet.",
+                _ => "Deleting is turned off in the settings.",
+            });
+            if button.clicked() {
+                actions.push(Action::AskToDelete(items.to_vec(), method));
+            }
+        }
+        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+            let mut count = format!("{} selected", format_count(items.len() as u64));
+            if !items.is_empty() {
+                count += &format!(", {}", format_size(self.weight(settings, items)));
+            }
+            ui.strong(count);
+            if items.is_empty() {
+                if ui.button("Done").on_hover_text("Esc").clicked() {
+                    actions.push(Action::StopPicking);
+                }
+            } else if ui.button("Clear").clicked() {
+                actions.push(Action::Clear);
+            }
+            let (text, color) = match &self.notice {
+                Some((text, true)) => (text.as_str(), palette.danger),
+                Some((text, false)) => (text.as_str(), palette.ink),
+                None if items.is_empty() => {
+                    ("Click everything you want to delete.", palette.ink_soft)
+                }
+                None => ("Click to add more. Ctrl+Z takes the last one back.", palette.ink_soft),
+            };
+            ui.add(Label::new(RichText::new(text).color(color)).truncate());
+        });
+    }
+
+    fn weight(&self, settings: &Settings, items: &[NodeId]) -> u64 {
+        items.iter().map(|&id| self.scan.tree.node(id).weight(settings.metric)).sum()
     }
 
     /// Says what the scan could not see, so totals are not mistaken for all.
@@ -461,10 +765,12 @@ impl Results {
             return;
         }
         let total = tree.node(self.folder).weight(settings.metric);
-        let selected = self.selected_row();
-        let scroll_to = std::mem::take(&mut self.scroll_to_selected)
-            .then(|| items.iter().position(|&id| Some(id) == selected))
-            .flatten();
+        let selected = self.selected.and_then(|id| self.row_of(id));
+        let scroll_to = self.scroll_to.take().and_then(|id| self.row_of(id));
+        let scroll_to = scroll_to.and_then(|row| items.iter().position(|&id| id == row));
+        let picked = self.picked.items();
+        let partly: HashSet<NodeId> =
+            picked.iter().flat_map(|&id| tree.ancestors(id).skip(1)).collect();
 
         let mut table = table(ui, self.tab as usize)
             .column(Column::remainder().at_least(120.0).clip(true))
@@ -477,19 +783,21 @@ impl Results {
             body.rows(ROW_HEIGHT, items.len(), |mut row| {
                 let id = items[row.index()];
                 let weight = tree.node(id).weight(settings.metric);
-                row.set_selected(selected == Some(id));
-                row.col(|ui| name_cell(ui, tree, id));
+                let mark = if self.picked.contains(id) {
+                    Some(Mark::Picked)
+                } else if partly.contains(&id) {
+                    Some(Mark::Partly)
+                } else {
+                    self.picked.around(tree, id).map(|_| Mark::Included)
+                };
+                row.set_selected(selected == Some(id) || mark == Some(Mark::Picked));
+                row.col(|ui| name_cell(ui, tree, id, mark));
                 row.col(|ui| number(ui, format_size(weight)));
                 row.col(|ui| share_cell(ui, weight, total));
 
                 let response = row.response();
-                if response.clicked() || response.secondary_clicked() {
-                    actions.push(Action::Select(id));
-                }
-                if response.double_clicked() {
-                    actions.push(Action::Enter(id));
-                }
-                response.context_menu(|ui| self.menu(ui, settings, id, actions));
+                self.click(&response, id, actions);
+                response.context_menu(|ui| self.menu(ui, settings, id, true, actions));
                 if tree.node(id).is_hidden() {
                     response.on_hover_text(hidden::explain(tree, id));
                 } else if self.tab == Tab::LargestFiles {
@@ -559,18 +867,32 @@ impl Results {
                 folder: self.folder,
                 metric: settings.metric,
                 selected: self.selected,
+                picked: self.picked.items(),
+                inside_picked: self.picked.contains(self.folder)
+                    || self.picked.around(&self.scan.tree, self.folder).is_some(),
                 highlight: self.highlight.as_ref(),
             };
             let (response, target) = self.treemap.show(ui, &scene);
-            let Some(id) = target.map(|tile| tile.node) else { return };
-            if response.clicked() || response.secondary_clicked() {
-                actions.push(Action::Select(id));
-                self.scroll_to_selected = true;
+            let Some(tile) = target else { return };
+            let (id, before) = (tile.node, actions.len());
+            let is_item = tile.content == Content::Item;
+            self.click(&response, id, actions);
+            if let Some(Action::Pick(_)) = actions.get(before) {
+                let on_frame = response
+                    .interact_pointer_pos()
+                    .is_some_and(|pos| self.treemap.on_frame(&tile, pos, response.rect));
+                if !is_item {
+                    let text = "Zoom in with the mouse wheel to select small items one by one.";
+                    actions[before] = Action::Tell(text.to_owned());
+                } else if on_frame {
+                    let text = "To select a whole folder, click its name.";
+                    actions[before] = Action::Tell(text.to_owned());
+                }
             }
-            if response.double_clicked() {
-                actions.push(Action::Enter(id));
+            if actions.len() > before {
+                self.scroll_to = Some(id);
             }
-            response.context_menu(|ui| self.menu(ui, settings, id, actions));
+            response.context_menu(|ui| self.menu(ui, settings, id, is_item, actions));
         });
     }
 
@@ -636,7 +958,15 @@ impl Results {
         }
     }
 
-    fn menu(&self, ui: &mut Ui, settings: &Settings, id: NodeId, actions: &mut Vec<Action>) {
+    /// `is_item` is false for a tile that stands for small items in `id`.
+    fn menu(
+        &self,
+        ui: &mut Ui,
+        settings: &Settings,
+        id: NodeId,
+        is_item: bool,
+        actions: &mut Vec<Action>,
+    ) {
         let mut item = |ui: &mut Ui, label: &str, action: Action| {
             if ui.button(label).clicked() {
                 actions.push(action);
@@ -661,14 +991,25 @@ impl Results {
             return;
         }
         ui.separator();
-        if let Some(reason) = self.refusal(id) {
+        let refusal = self.refusal(id);
+        if self.picked.contains(id) {
+            item(ui, "Take out of selection", Action::TakeOut(id));
+        } else if let Some(folder) = self.picked.around(&self.scan.tree, id) {
+            let text = format!("Included in “{}”", self.name(folder));
+            ui.add_enabled(false, egui::Button::new(text));
+        } else if is_item && refusal.is_none() {
+            item(ui, "Add to selection", Action::Pick(id));
+        }
+        let picked = self.picked.items();
+        if let (Some(reason), []) = (refusal, picked) {
             ui.add_enabled(false, egui::Button::new("Cannot be deleted here"))
                 .on_disabled_hover_text(reason);
             return;
         }
-        item(ui, "Move to Recycle Bin…", Action::AskToDelete(id, Method::RecycleBin));
-        if settings.deleting == Deleting::RecycleBinAndPermanent {
-            item(ui, "Delete permanently…", Action::AskToDelete(id, Method::Permanent));
+        for &method in methods(settings) {
+            let items = if picked.is_empty() { vec![id] } else { picked.to_vec() };
+            let label = delete_label(method, picked.len());
+            item(ui, &label, Action::AskToDelete(items, method));
         }
     }
 
@@ -677,34 +1018,50 @@ impl Results {
             theme::modal(ui.ctx(), "deleting").show(ui.ctx(), |ui| {
                 ui.horizontal(|ui| {
                     ui.spinner();
-                    let name = self.scan.tree.name(running.id).to_string_lossy();
-                    ui.label(format!("Deleting “{name}”…"));
+                    ui.label(match running.items[..] {
+                        [id] => format!("Deleting “{}”…", self.name(id)),
+                        _ => format!("Deleting {}…", count_items(running.items.len())),
+                    });
                 });
             });
             return;
         }
-        let Some(question) = &mut self.question else { return };
-        let (id, method) = (question.id, question.method);
+        let Some(mut question) = self.question.take() else { return };
         let (tree, palette) = (&self.scan.tree, theme::palette(ui));
-        let (node, path) = (tree.node(id), tree.path(id));
-        let permanent = method == Method::Permanent;
+        let permanent = question.method == Method::Permanent;
 
         let response = theme::modal(ui.ctx(), "delete").show(ui.ctx(), |ui| {
-            ui.set_width(420.0);
-            ui.heading(if permanent { "Delete permanently?" } else { "Move to the Recycle Bin?" });
+            ui.set_width(if question.list { 520.0 } else { 420.0 });
+            let what = match question.list {
+                true => format!(" {}", count_items(question.items.len())),
+                false => String::new(),
+            };
+            ui.heading(match permanent {
+                true => format!("Delete{what} permanently?"),
+                false => format!("Move{what} to the Recycle Bin?"),
+            });
             ui.add_space(8.0);
-            ui.add(Label::new(RichText::new(path.display().to_string()).strong()).wrap());
-            let size = format_size(node.weight(settings.metric));
-            ui.label(match node.is_dir() {
-                true => format!("{size}, {} files", format_count(node.files.into())),
+            if let ([id], false) = (&question.items[..], question.list) {
+                let path = tree.path(*id).display().to_string();
+                ui.add(Label::new(RichText::new(path).strong()).wrap());
+            }
+            let size = format_size(self.weight(settings, &question.items));
+            let files = question.items.iter().map(|&id| u64::from(tree.node(id).files)).sum();
+            let any_folder = question.items.iter().any(|&id| tree.node(id).is_dir());
+            ui.label(match any_folder {
+                true => format!("{size}, {} files", format_count(files)),
                 false => size,
             });
-            if delete::is_synced(&path) {
+            if question.list {
+                self.question_list(ui, settings, &question.items, actions);
+            }
+            if question.synced {
+                let what = if question.items.len() == 1 { "This" } else { "Some of this" };
                 ui.add_space(8.0);
-                ui.label(
-                    "This is synced with OneDrive. It will also be deleted from OneDrive and \
-                     from your other devices.",
-                );
+                ui.label(format!(
+                    "{what} is synced with OneDrive. It will also be deleted from OneDrive and \
+                     from your other devices."
+                ));
             }
             if permanent {
                 ui.add_space(8.0);
@@ -720,15 +1077,84 @@ impl Results {
                 let button = egui::Button::new(RichText::new(label).color(theme::ink_on(fill)));
                 let allowed = !permanent || question.understood;
                 if ui.add_enabled(allowed, button.fill(fill)).clicked() {
-                    actions.push(Action::Delete(id, method));
+                    actions.push(Action::Delete);
                 }
                 cancelled = ui.button("Cancel").clicked();
             });
             cancelled
         });
-        if response.inner || response.should_close() {
-            self.question = None;
+        if !response.inner && !response.should_close() {
+            self.question = Some(question);
         }
+    }
+
+    /// Everything that is about to be deleted, with a way to take things out.
+    fn question_list(
+        &self,
+        ui: &mut Ui,
+        settings: &Settings,
+        items: &[NodeId],
+        actions: &mut Vec<Action>,
+    ) {
+        let tree = &self.scan.tree;
+        let room = (ui.ctx().content_rect().height() - 320.0).clamp(3.0 * ROW_HEIGHT, 320.0);
+        ui.add_space(4.0);
+        let list = ScrollArea::vertical().max_height(room).auto_shrink([false, true]);
+        list.show_rows(ui, ROW_HEIGHT, items.len(), |ui, rows| {
+            for &id in &items[rows] {
+                let path = tree.path(id);
+                let size = vec2(ui.available_width(), ROW_HEIGHT);
+                ui.allocate_ui_with_layout(size, Layout::right_to_left(Align::Center), |ui| {
+                    ui.set_min_size(size);
+                    ui.add_space(10.0);
+                    let button = egui::Button::new("×").min_size(vec2(24.0, 0.0));
+                    let button = ui.add(button).on_hover_text("Take out. Ctrl+Z puts it back");
+                    // The next row moves up, so a second click would hit that.
+                    if button.clicked() && !button.double_clicked() && !button.triple_clicked() {
+                        actions.push(Action::TakeOut(id));
+                    }
+                    ui.label(format_size(tree.node(id).weight(settings.metric)));
+                    let names = ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                        name_cell(ui, tree, id, None);
+                        if let Some(folder) = path.parent().filter(|_| ui.available_width() > 40.0)
+                        {
+                            let folder = RichText::new(folder.display().to_string()).small().weak();
+                            ui.add(Label::new(folder).truncate());
+                        }
+                    });
+                    names.response.on_hover_text(path.display().to_string());
+                });
+            }
+        });
+    }
+}
+
+/// The ways of deleting that the settings allow.
+fn methods(settings: &Settings) -> &'static [Method] {
+    match settings.deleting {
+        Deleting::Off => &[],
+        Deleting::RecycleBin => &[Method::RecycleBin],
+        Deleting::RecycleBinAndPermanent => &[Method::RecycleBin, Method::Permanent],
+    }
+}
+
+fn count_items(count: usize) -> String {
+    match count {
+        1 => "1 item".to_owned(),
+        _ => format!("{} items", format_count(count as u64)),
+    }
+}
+
+/// For a button that asks before deleting `count` picked items, or else the
+/// one item the button is about.
+fn delete_label(method: Method, count: usize) -> String {
+    let what = match count {
+        0 => String::new(),
+        _ => format!(" {}", count_items(count)),
+    };
+    match method {
+        Method::RecycleBin => format!("Move{what} to Recycle Bin…"),
+        Method::Permanent => format!("Delete{what} permanently…"),
     }
 }
 
@@ -776,10 +1202,35 @@ fn share_cell(ui: &mut Ui, weight: u64, total: u64) {
     usage_bar(ui, share, 5.0);
 }
 
-fn name_cell(ui: &mut Ui, tree: &Tree, id: NodeId) {
+/// How an item relates to the ones picked.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mark {
+    Picked,
+    /// It is in a picked folder.
+    Included,
+    /// Something in this folder is picked.
+    Partly,
+}
+
+/// Icon and name, or a mark in place of the icon.
+fn name_cell(ui: &mut Ui, tree: &Tree, id: NodeId, mark: Option<Mark>) {
     let node = tree.node(id);
     let name = tree.name(id);
-    if node.is_hidden() {
+    if let Some(mark) = mark {
+        let (rect, _) = ui.allocate_exact_size(vec2(14.0, 14.0), Sense::hover());
+        let (palette, center) = (theme::palette(ui), rect.center());
+        match mark {
+            Mark::Picked => theme::tick(ui.painter(), center, 7.5, palette.accent),
+            Mark::Included => {
+                let faded = palette.surface.lerp_to_gamma(palette.accent, 0.45);
+                theme::tick(ui.painter(), center, 7.5, faded);
+            }
+            Mark::Partly => {
+                ui.painter().circle_stroke(center, 6.5, Stroke::new(1.5, palette.accent));
+                ui.painter().circle_filled(center, 3.0, palette.accent);
+            }
+        }
+    } else if node.is_hidden() {
         let (rect, _) = ui.allocate_exact_size(vec2(14.0, 14.0), Sense::hover());
         let mark = Rect::from_center_size(rect.center(), vec2(12.0, 12.0));
         theme::fill_hidden(ui.painter(), theme::palette(ui), mark, 2.0, false);
@@ -1111,5 +1562,391 @@ mod tests {
         harness.drop_at(to);
         harness.run_steps(3);
         assert_eq!(harness.state().results.selected, Some(before.node));
+    }
+
+    const CTRL: Modifiers = Modifiers::COMMAND.plus(Modifiers::CTRL);
+
+    fn tap_ctrl(harness: &mut Harness<'_, State>) {
+        harness.event(egui::Event::ModifiersChanged(CTRL));
+        harness.event(egui::Event::ModifiersChanged(Modifiers::NONE));
+        harness.run_steps(3);
+    }
+
+    fn undo(harness: &mut Harness<'_, State>) {
+        harness.key_press_modifiers(CTRL, Key::Z);
+        harness.run_steps(3);
+    }
+
+    fn click(harness: &mut Harness<'_, State>, label: &str) {
+        harness.get_by_label(label).click();
+        harness.run_steps(3);
+    }
+
+    fn click_at(harness: &mut Harness<'_, State>, pos: egui::Pos2) {
+        harness.hover_at(pos);
+        harness.drag_at(pos);
+        harness.drop_at(pos);
+        harness.run_steps(3);
+    }
+
+    /// Two clicks in short succession.
+    fn double_click(harness: &mut Harness<'_, State>, label: &str) {
+        let set_delay = |harness: &Harness<'_, State>, delay| {
+            harness.ctx.options_mut(|o| o.input_options.max_double_click_delay = delay);
+        };
+        set_delay(harness, 1.0);
+        harness.get_by_label(label).click();
+        harness.get_by_label(label).click();
+        harness.step();
+        set_delay(harness, 0.3);
+        harness.run_steps(3);
+    }
+
+    fn picked(harness: &Harness<'_, State>) -> Vec<String> {
+        let results = &harness.state().results;
+        results.picked.items().iter().map(|&id| results.name(id)).collect()
+    }
+
+    fn is_picking(harness: &Harness<'_, State>) -> bool {
+        harness.state().results.picked.is_on()
+    }
+
+    fn notice<'a>(harness: &'a Harness<'_, State>) -> &'a str {
+        harness.state().results.notice.as_ref().map_or("", |(text, _)| text)
+    }
+
+    fn tile(harness: &Harness<'_, State>, name: &str) -> (NodeId, Rect) {
+        let results = &harness.state().results;
+        let tile = results.treemap.tiles().iter().find(|tile| results.name(tile.node) == name);
+        let tile = tile.unwrap();
+        let corner = pos2(tile.rect.x as f32, tile.rect.y as f32);
+        (tile.node, Rect::from_min_size(corner, vec2(tile.rect.w as f32, tile.rect.h as f32)))
+    }
+
+    #[test]
+    fn after_tapping_ctrl_clicks_only_add_and_ctrl_z_takes_the_last_one_back() {
+        let mut harness = harness(sample(), Deleting::RecycleBin);
+        tap_ctrl(&mut harness);
+        assert!(harness.query_by_label("0 selected").is_some());
+        for name in ["notes", "movies", "backup.zip"] {
+            click(&mut harness, name);
+        }
+        assert_eq!(picked(&harness), ["notes", "movies", "backup.zip"]);
+        assert!(harness.query_by_label("3 selected, 1.32 KB").is_some());
+        assert!(harness.query_by_label("Move 3 items to Recycle Bin…").is_some());
+
+        click(&mut harness, "movies");
+        tap_ctrl(&mut harness);
+        click(&mut harness, "notes");
+        assert_eq!(picked(&harness), ["notes", "movies", "backup.zip"]);
+        assert!(notice(&harness).starts_with("“notes” is already selected."));
+
+        undo(&mut harness);
+        assert_eq!(picked(&harness), ["notes", "movies"]);
+        assert_eq!(notice(&harness), "Took “backup.zip” out.");
+        undo(&mut harness);
+        undo(&mut harness);
+        undo(&mut harness);
+        assert!(picked(&harness).is_empty() && is_picking(&harness));
+
+        click(&mut harness, "Done");
+        assert!(!is_picking(&harness));
+        click(&mut harness, "movies");
+        click(&mut harness, "notes");
+        assert!(picked(&harness).is_empty());
+        let results = &harness.state().results;
+        assert_eq!(results.selected.map(|id| results.name(id)).unwrap(), "notes");
+    }
+
+    #[test]
+    fn ctrl_includes_what_was_clicked_before_but_not_where_one_came_from() {
+        let ctrl_click = |harness: &mut Harness<'_, State>, name: &str| {
+            harness.get_by_label(name).click_modifiers(CTRL);
+            harness.run_steps(3);
+        };
+        let mut first = harness(sample(), Deleting::RecycleBin);
+        click(&mut first, "notes");
+        tap_ctrl(&mut first);
+        assert_eq!(picked(&first), ["notes"]);
+
+        let mut second = harness(sample(), Deleting::RecycleBin);
+        click(&mut second, "notes");
+        ctrl_click(&mut second, "movies");
+        ctrl_click(&mut second, "movies");
+        assert_eq!(picked(&second), ["notes", "movies"]);
+
+        let mut third = harness(sample(), Deleting::RecycleBin);
+        double_click(&mut third, "movies");
+        third.key_press(Key::Backspace);
+        third.run_steps(3);
+        assert!(third.state().results.selected.is_some());
+        ctrl_click(&mut third, "notes");
+        assert_eq!(picked(&third), ["notes"]);
+    }
+
+    #[test]
+    fn ctrl_in_shortcuts_and_zooming_does_not_turn_picking_on() {
+        let mut harness = harness(sample(), Deleting::RecycleBin);
+        harness.key_press_modifiers(CTRL, Key::A);
+        harness.run_steps(3);
+        assert!(!is_picking(&harness));
+        undo(&mut harness);
+        assert!(!is_picking(&harness));
+    }
+
+    #[test]
+    fn nothing_moves_when_picking_starts_and_ends() {
+        for size in [vec2(1100.0, 700.0), vec2(720.0, 460.0)] {
+            let mut harness = harness(sample(), Deleting::RecycleBinAndPermanent);
+            harness.set_size(size);
+            harness.run_steps(3);
+            let places = |harness: &Harness<'_, State>| {
+                (harness.get_by_label("notes").rect(), tile(harness, "backup.zip").1)
+            };
+            let before = places(&harness);
+            tap_ctrl(&mut harness);
+            assert_eq!(places(&harness), before);
+            click(&mut harness, "notes");
+            assert_eq!(places(&harness), before);
+
+            let window = Rect::from_min_size(pos2(0.0, 0.0), size);
+            let mut left = 0.0;
+            for label in [
+                "1 selected, 50 B",
+                "Clear",
+                "Click to add more. Ctrl+Z takes the last one back.",
+                "Delete 1 item permanently…",
+                "Move 1 item to Recycle Bin…",
+            ] {
+                let rect = harness.get_by_label(label).rect();
+                assert!(window.contains_rect(rect) && rect.left() >= left, "{label}: {rect:?}");
+                left = rect.right();
+            }
+        }
+    }
+
+    #[test]
+    fn clearing_can_be_undone_and_esc_never_loses_anything() {
+        let mut harness = harness(sample(), Deleting::RecycleBin);
+        tap_ctrl(&mut harness);
+        click(&mut harness, "notes");
+        click(&mut harness, "movies");
+        harness.key_press(Key::Escape);
+        harness.run_steps(3);
+        assert_eq!(picked(&harness), ["notes", "movies"]);
+
+        click(&mut harness, "Clear");
+        assert!(picked(&harness).is_empty() && is_picking(&harness));
+        undo(&mut harness);
+        assert_eq!(picked(&harness), ["notes", "movies"]);
+        assert_eq!(notice(&harness), "2 items are selected again.");
+
+        click(&mut harness, "Clear");
+        harness.key_press(Key::Escape);
+        harness.run_steps(3);
+        assert!(!is_picking(&harness));
+        undo(&mut harness);
+        assert!(is_picking(&harness));
+        assert_eq!(picked(&harness), ["notes", "movies"]);
+    }
+
+    #[test]
+    fn items_can_be_picked_across_folders_and_by_looking_inside() {
+        let mut harness = harness(sample(), Deleting::RecycleBin);
+        tap_ctrl(&mut harness);
+        click(&mut harness, "notes");
+        double_click(&mut harness, "movies");
+        assert_eq!(names(&harness), ["a.mp4", "b.mp4"]);
+        assert_eq!(picked(&harness), ["notes"], "only looked inside");
+        double_click(&mut harness, "b.mp4");
+        assert_eq!(picked(&harness), ["notes", "b.mp4"]);
+
+        harness.key_press(Key::Backspace);
+        harness.run_steps(3);
+        assert_eq!(picked(&harness), ["notes", "b.mp4"]);
+        click(&mut harness, "movies");
+        assert_eq!(picked(&harness), ["notes", "movies"], "includes b.mp4");
+        double_click(&mut harness, "movies");
+        assert_eq!(picked(&harness), ["notes", "movies"], "it was picked before");
+        click(&mut harness, "a.mp4");
+        assert_eq!(picked(&harness), ["notes", "movies"]);
+        assert_eq!(notice(&harness), "“a.mp4” is already included in “movies”.");
+        undo(&mut harness);
+        assert_eq!(picked(&harness), ["notes", "b.mp4"]);
+    }
+
+    #[test]
+    fn the_map_picks_files_and_titles_but_not_what_is_unclear() {
+        let mut harness = harness(sample_with_hidden_space(), Deleting::RecycleBin);
+        tap_ctrl(&mut harness);
+        let backup = tile(&harness, "backup.zip").1;
+        click_at(&mut harness, backup.center());
+        click_at(&mut harness, backup.center() + vec2(9.0, 9.0));
+        assert_eq!(picked(&harness), ["backup.zip"]);
+
+        let movies = tile(&harness, "movies").1;
+        click_at(&mut harness, movies.left_bottom() + vec2(1.0, -40.0));
+        assert_eq!(picked(&harness), ["backup.zip"]);
+        assert_eq!(notice(&harness), "To select a whole folder, click its name.");
+        click_at(&mut harness, movies.center_top() + vec2(0.0, 8.0));
+        assert_eq!(picked(&harness), ["backup.zip", "movies"]);
+
+        let index = tile(&harness, "Index").1;
+        click_at(&mut harness, index.center());
+        assert_eq!(picked(&harness), ["backup.zip", "movies"]);
+        assert!(notice(&harness).starts_with("“Index” cannot be selected."));
+    }
+
+    #[test]
+    fn many_small_files_drawn_as_one_are_not_picked_as_one() {
+        let mut harness = harness(sample_with_small_files(), Deleting::RecycleBin);
+        tap_ctrl(&mut harness);
+        let small = pos2(1000.0, 500.0);
+        click_at(&mut harness, small);
+        assert!(picked(&harness).is_empty());
+        assert!(notice(&harness).starts_with("Zoom in"));
+        harness.hover_at(small);
+        harness.run_steps(2);
+        scroll(&mut harness, 8.0);
+        click_at(&mut harness, small);
+        assert!(picked(&harness)[0].ends_with(".zip"));
+    }
+
+    #[test]
+    fn the_menu_takes_out_and_adds() {
+        let mut harness = harness(sample(), Deleting::RecycleBin);
+        open_menu(&mut harness, "notes");
+        click(&mut harness, "Add to selection");
+        click(&mut harness, "movies");
+        assert_eq!(picked(&harness), ["notes", "movies"]);
+
+        open_menu(&mut harness, "notes");
+        assert!(harness.query_by_label("Add to selection").is_none());
+        click(&mut harness, "Take out of selection");
+        assert_eq!(picked(&harness), ["movies"]);
+        undo(&mut harness);
+        assert_eq!(picked(&harness), ["notes", "movies"]);
+
+        open_menu(&mut harness, "backup.zip");
+        assert_eq!(picked(&harness), ["notes", "movies"], "a right click picks nothing");
+        harness.get_all_by_label("Move 2 items to Recycle Bin…").next().unwrap().click();
+        harness.run_steps(3);
+        let question = harness.state().results.question.as_ref().unwrap();
+        assert_eq!(question.items.len(), 2);
+    }
+
+    #[test]
+    fn nothing_can_be_picked_when_deleting_is_off() {
+        let mut harness = harness(sample(), Deleting::Off);
+        tap_ctrl(&mut harness);
+        assert!(!is_picking(&harness));
+        assert!(notice(&harness).contains("turned off in the settings"));
+        harness.get_by_label("notes").click_modifiers(CTRL);
+        harness.run_steps(3);
+        assert!(!is_picking(&harness));
+        open_menu(&mut harness, "movies");
+        assert!(harness.query_by_label("Add to selection").is_none());
+    }
+
+    #[test]
+    fn rescanning_does_not_throw_away_a_selection() {
+        let mut harness = harness(sample(), Deleting::RecycleBin);
+        tap_ctrl(&mut harness);
+        click(&mut harness, "notes");
+        for leave in ["Rescan", "Drives"] {
+            click(&mut harness, leave);
+            assert_eq!(notice(&harness), "This would lose your selection. Clear it first.");
+            click(&mut harness, "movies");
+            undo(&mut harness);
+        }
+    }
+
+    #[test]
+    fn the_question_lists_everything_and_lets_items_go() {
+        let mut harness = harness(sample(), Deleting::RecycleBin);
+        tap_ctrl(&mut harness);
+        for name in ["notes", "movies", "backup.zip"] {
+            click(&mut harness, name);
+        }
+        harness.key_press(Key::Delete);
+        harness.run_steps(3);
+        assert!(harness.query_by_label("Move 3 items to the Recycle Bin?").is_some());
+        assert!(harness.query_by_label("1.32 KB, 4 files").is_some());
+        let listed = |harness: &Harness<'_, State>| -> Vec<String> {
+            let results = &harness.state().results;
+            let items = results.question.iter().flat_map(|question| &question.items);
+            items.map(|&id| results.name(id)).collect()
+        };
+        assert_eq!(listed(&harness), ["movies", "backup.zip", "notes"]);
+
+        harness.get_all_by_label("×").nth(1).unwrap().click();
+        harness.run_steps(3);
+        assert_eq!(listed(&harness), ["movies", "notes"]);
+        assert_eq!(picked(&harness), ["notes", "movies"]);
+        undo(&mut harness);
+        assert_eq!(listed(&harness), ["movies", "backup.zip", "notes"]);
+
+        click(&mut harness, "Cancel");
+        assert_eq!(picked(&harness), ["notes", "movies", "backup.zip"]);
+        harness.key_press(Key::Delete);
+        harness.run_steps(3);
+        for _ in 0..3 {
+            harness.get_all_by_label("×").next().unwrap().click();
+            harness.run_steps(3);
+        }
+        assert!(harness.state().results.question.is_none() && picked(&harness).is_empty());
+        undo(&mut harness);
+        assert_eq!(picked(&harness).len(), 1);
+    }
+
+    #[test]
+    fn deleting_several_removes_them_and_keeps_what_failed_selected() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = |name: &str| dir.path().join(name);
+        std::fs::create_dir(path("folder")).unwrap();
+        for (name, size) in
+            [("folder/in", 40_000), ("one", 30_000), ("two", 20_000), ("kept", 9_000)]
+        {
+            std::fs::write(path(name), vec![1; size]).unwrap();
+        }
+        let tree = diskah_core::scan(dir.path(), &Default::default()).unwrap().tree;
+        let mut harness = harness(tree, Deleting::RecycleBinAndPermanent);
+        tap_ctrl(&mut harness);
+        for name in ["folder", "one", "two"] {
+            click(&mut harness, name);
+        }
+
+        use std::os::windows::fs::OpenOptionsExt;
+        let in_use = std::fs::File::options().read(true).share_mode(0).open(path("one")).unwrap();
+        let delete = |harness: &mut Harness<'_, State>, button: &str| {
+            click(harness, button);
+            click(harness, "Delete permanently");
+            assert!(harness.state().results.running.is_none(), "the box is not ticked yet");
+            click(harness, "I understand this cannot be undone");
+            harness.get_by_label("Delete permanently").click();
+            harness.run_steps(3);
+            for _ in 0..300 {
+                if harness.state().results.running.is_none() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+                harness.step();
+            }
+            harness.run_steps(2);
+        };
+        delete(&mut harness, "Delete 3 items permanently…");
+        assert_eq!(names(&harness), ["one", "kept"]);
+        assert_eq!(picked(&harness), ["one"]);
+        let text = notice(&harness);
+        assert!(text.starts_with("Deleted 2 of 3 items. Could not delete “one”:"), "{text}");
+        assert!(!path("folder").exists() && path("one").exists() && !path("two").exists());
+
+        drop(in_use);
+        delete(&mut harness, "Delete 1 item permanently…");
+        assert_eq!(names(&harness), ["kept"]);
+        assert!(!path("one").exists() && path("kept").exists());
+        assert!(!is_picking(&harness), "all done");
+        undo(&mut harness);
+        assert!(picked(&harness).is_empty(), "there is nothing to bring back");
     }
 }

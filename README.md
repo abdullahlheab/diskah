@@ -22,6 +22,8 @@ colour says what kind of file it is.
   where all of it is.
 - **Down to the smallest file.** Files too small to draw are merged into one block. Zoom in and the
   block splits up into single files, each still in its place.
+- **Clean up in one go.** Press Ctrl once and every click adds a file or folder to the selection.
+  Then move it all to the Recycle Bin together.
 - **Careful deleting.** To the Recycle Bin by default. The settings can turn deleting off, or add
   permanent deletion. Windows itself, whole drives and your user folder are always refused.
 
@@ -57,6 +59,8 @@ Then run `diskah`, or `diskah D:\some\folder` to scan just one folder.
 | Click | Select |
 | Double-click, <kbd>Enter</kbd> | Look inside a folder, or go to the folder a file is in |
 | Right-click | Open, show in Explorer, copy path, delete |
+| <kbd>Ctrl</kbd> | Press once to select several: from then on, every click adds |
+| <kbd>Ctrl</kbd>+<kbd>Z</kbd> | Take the last one out of the selection again |
 | Mouse wheel, <kbd>+</kbd> <kbd>-</kbd> | Zoom the map |
 | Drag | Move around when zoomed in |
 | <kbd>0</kbd> | Show the whole map again |
@@ -64,6 +68,12 @@ Then run `diskah`, or `diskah D:\some\folder` to scan just one folder.
 | <kbd>↑</kbd> <kbd>↓</kbd> | Move through the list |
 | <kbd>Del</kbd>, <kbd>Shift</kbd>+<kbd>Del</kbd> | Delete, after asking. The second is permanent, if allowed in the settings |
 | <kbd>F5</kbd> | Scan again |
+
+While several items are selected, the bar at the bottom shows how many there are and how much space
+they take, next to the button that moves them all to the Recycle Bin. A click never takes anything
+out, not even a second click on the same item. Use <kbd>Ctrl</kbd>+<kbd>Z</kbd> or the right-click
+menu for that. Before anything is deleted, diskah lists everything, and you can still remove single
+items from that list.
 
 ## Good to know
 

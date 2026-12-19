@@ -4,7 +4,7 @@ use std::sync::Arc;
 use diskah_core::Kind;
 use eframe::egui::{
     self, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Modal, Painter,
-    Rect, Stroke, StrokeKind, Style, TextStyle, Theme, Ui, Visuals, pos2,
+    Pos2, Rect, Stroke, StrokeKind, Style, TextStyle, Theme, Ui, Visuals, pos2,
 };
 
 /// Colours for one appearance.
@@ -86,6 +86,14 @@ pub fn fill_hidden(painter: &Painter, palette: &Palette, rect: Rect, rounding: f
         x += gap;
     }
     painter.rect_stroke(rect, rounding, Stroke::new(1.0, stripe), StrokeKind::Inside);
+}
+
+/// A tick in a filled circle.
+pub fn tick(painter: &Painter, center: Pos2, radius: f32, fill: Color32) {
+    painter.circle_filled(center, radius, fill);
+    let points = [(-0.42, 0.04), (-0.1, 0.36), (0.45, -0.3)];
+    let points = points.map(|(x, y)| center + egui::vec2(x, y) * radius).to_vec();
+    painter.line(points, Stroke::new(radius * 0.23, ink_on(fill)));
 }
 
 pub fn palette(ui: &Ui) -> &'static Palette {

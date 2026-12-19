@@ -34,21 +34,36 @@ impl Owner {
     }
 }
 
-/// Deletes a file or folder. Blocks, possibly for minutes.
+/// Deletes files and folders. Blocks, possibly for minutes.
 ///
-/// `Ok` means it is gone. After an error, part of a folder may be gone.
-pub fn delete(path: &Path, method: Method, owner: Owner) -> Result<(), String> {
-    if let Some(reason) = refusal(path) {
-        return Err(reason.to_owned());
-    }
+/// There is one result for each path, in order. `Ok` means it is gone. After an
+/// error, part of a folder may be gone.
+pub fn delete(paths: &[PathBuf], method: Method, owner: Owner) -> Vec<Result<(), String>> {
+    let mut results: Vec<Result<(), String>> = paths
+        .iter()
+        .map(|path| match refusal(path) {
+            Some(reason) => Err(reason.to_owned()),
+            None => Ok(()),
+        })
+        .collect();
     match method {
-        Method::RecycleBin => recycle(path, owner)?,
-        Method::Permanent => remove(path).map_err(|error| error.to_string())?,
+        Method::RecycleBin => recycle(paths, &mut results, owner),
+        Method::Permanent => {
+            for (path, result) in paths.iter().zip(&mut results).filter(|(_, r)| r.is_ok()) {
+                *result = remove(path).map_err(|error| error.to_string());
+            }
+        }
     }
-    match fs::symlink_metadata(path) {
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-        _ => Err("Windows reported success, but it is still there.".to_owned()),
+    for (path, result) in paths.iter().zip(&mut results).filter(|(_, r)| r.is_ok()) {
+        if !is_gone(path) {
+            *result = Err("Windows reported success, but it is still there.".to_owned());
+        }
     }
+    results
+}
+
+fn is_gone(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
 }
 
 fn remove(path: &Path) -> io::Result<()> {
@@ -59,37 +74,65 @@ fn remove(path: &Path) -> io::Result<()> {
     }
 }
 
-fn recycle(path: &Path, owner: Owner) -> Result<(), String> {
-    let run = || -> windows::core::Result<bool> {
-        // SAFETY: COM is initialised on this thread by the caller below, and
-        // all interfaces are released when this closure returns.
-        unsafe {
-            let operation: IFileOperation = CoCreateInstance(&FileOperation, None, CLSCTX_ALL)?;
-            if owner.0 != 0 {
-                operation.SetOwnerWindow(HWND(owner.0 as *mut _))?;
-            }
-            // Confirmation already happened. But if the item cannot go to the
-            // bin (too big, or a drive without one), Windows would silently
-            // erase it, so it must ask about that.
-            operation.SetOperationFlags(
-                FOFX_RECYCLEONDELETE | FOF_NOCONFIRMATION | FOF_WANTNUKEWARNING,
-            )?;
-            let item: IShellItem = SHCreateItemFromParsingName(&HSTRING::from(path), None)?;
-            operation.DeleteItem(&item, None)?;
-            operation.PerformOperations()?;
-            Ok(operation.GetAnyOperationsAborted()?.as_bool())
-        }
-    };
+/// Recycles all paths that have no error yet, in one go, so that Windows shows
+/// one progress window and undoes them together.
+fn recycle(paths: &[PathBuf], results: &mut [Result<(), String>], owner: Owner) {
     // SAFETY: balanced with `CoUninitialize`, on a thread of our own.
-    let aborted = unsafe {
-        CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE)
-            .ok()
-            .map_err(|error| error.message())?;
-        let result = run();
-        CoUninitialize();
-        result.map_err(|error| error.message())?
+    let ended = unsafe {
+        CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE).ok().and_then(
+            |()| {
+                let ended = run_recycling(paths, results, owner);
+                CoUninitialize();
+                ended
+            },
+        )
     };
-    if aborted { Err("Cancelled.".to_owned()) } else { Ok(()) }
+    // That is about the whole operation, which may have stopped halfway.
+    let error = match ended {
+        Ok(false) => return,
+        Ok(true) => "Cancelled.".to_owned(),
+        Err(error) => error.message(),
+    };
+    for (path, result) in paths.iter().zip(results).filter(|(_, r)| r.is_ok()) {
+        if !is_gone(path) {
+            *result = Err(error.clone());
+        }
+    }
+}
+
+/// Whether anything was cancelled.
+///
+/// # Safety
+/// COM must be initialised on this thread. All interfaces are released on return.
+unsafe fn run_recycling(
+    paths: &[PathBuf],
+    results: &mut [Result<(), String>],
+    owner: Owner,
+) -> windows::core::Result<bool> {
+    // SAFETY: the caller has initialised COM.
+    unsafe {
+        let operation: IFileOperation = CoCreateInstance(&FileOperation, None, CLSCTX_ALL)?;
+        if owner.0 != 0 {
+            operation.SetOwnerWindow(HWND(owner.0 as *mut _))?;
+        }
+        // Confirmation already happened. But if an item cannot go to the bin
+        // (too big, or a drive without one), Windows would silently erase it,
+        // so it must ask about that.
+        operation
+            .SetOperationFlags(FOFX_RECYCLEONDELETE | FOF_NOCONFIRMATION | FOF_WANTNUKEWARNING)?;
+        for (path, result) in paths.iter().zip(results.iter_mut()).filter(|(_, r)| r.is_ok()) {
+            let item = SHCreateItemFromParsingName(&HSTRING::from(path.as_path()), None);
+            *result = item
+                .and_then(|item: IShellItem| operation.DeleteItem(&item, None))
+                .map_err(|error| error.message());
+        }
+        // With nothing to do, performing would be an error.
+        if results.iter().all(Result::is_err) {
+            return Ok(false);
+        }
+        operation.PerformOperations()?;
+        Ok(operation.GetAnyOperationsAborted()?.as_bool())
+    }
 }
 
 /// Why this item must not be deleted from here, if so.
@@ -218,7 +261,8 @@ mod tests {
             .unwrap();
         assert!(made.status.success());
 
-        delete(&doomed, Method::Permanent, Owner(0)).unwrap();
+        let results = delete(std::slice::from_ref(&doomed), Method::Permanent, Owner(0));
+        assert_eq!(results, [Ok(())]);
         assert!(!doomed.exists());
         assert_eq!(fs::read_to_string(kept.join("file")).unwrap(), "keep me");
     }
@@ -226,19 +270,48 @@ mod tests {
     #[test]
     fn deleting_something_missing_is_an_error() {
         let dir = tempfile::tempdir().unwrap();
-        let missing = dir.path().join("missing");
-        assert!(delete(&missing, Method::Permanent, Owner(0)).is_err());
-        assert!(delete(&missing, Method::RecycleBin, Owner(0)).is_err());
+        let missing = [dir.path().join("missing")];
+        for method in [Method::Permanent, Method::RecycleBin] {
+            assert!(delete(&missing, method, Owner(0))[0].is_err());
+        }
     }
 
-    /// Leaves one tiny file in the Recycle Bin, so it only runs when asked for.
+    #[test]
+    fn one_failure_does_not_stop_the_others() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = |name: &str| {
+            let path = dir.path().join(name);
+            fs::write(&path, "x").unwrap();
+            path
+        };
+        // Made up, so that a mistake in `refusal` would do no harm.
+        let refused = PathBuf::from(env::var_os("SystemRoot").unwrap()).join("diskah test missing");
+        let paths = [file("a"), dir.path().join("missing"), refused.clone(), file("b")];
+        let results = delete(&paths, Method::Permanent, Owner(0));
+        let worked: Vec<bool> = results.iter().map(Result::is_ok).collect();
+        assert_eq!(worked, [true, false, false, true]);
+        assert_eq!(results[2], Err(refusal(&refused).unwrap().to_owned()));
+        assert!(!paths[0].exists() && !paths[3].exists());
+    }
+
+    /// Leaves a few tiny files in the Recycle Bin, so it only runs when asked for.
     #[test]
     #[ignore = "uses the real Recycle Bin"]
-    fn recycling_moves_the_file_to_the_bin() {
+    fn recycling_moves_everything_to_the_bin_except_what_fails() {
         let dir = tempfile::tempdir().unwrap();
-        let file = dir.path().join("diskah test - safe to delete.txt");
-        fs::write(&file, "diskah test").unwrap();
-        delete(&file, Method::RecycleBin, Owner(0)).unwrap();
-        assert!(!file.exists());
+        let path = |name: &str| dir.path().join(format!("diskah test - safe to delete {name}"));
+        let paths = [path("1.txt"), path("missing"), path("folder"), path("2.txt")];
+        fs::write(&paths[0], "diskah test").unwrap();
+        fs::create_dir(&paths[2]).unwrap();
+        fs::write(paths[2].join("3.txt"), "diskah test").unwrap();
+        fs::write(&paths[3], "diskah test").unwrap();
+        let kept = path("kept.txt");
+        fs::write(&kept, "diskah test").unwrap();
+
+        let results = delete(&paths, Method::RecycleBin, Owner(0));
+        let worked: Vec<bool> = results.iter().map(Result::is_ok).collect();
+        assert_eq!(worked, [true, false, true, true], "{results:?}");
+        assert!(paths.iter().all(|path| !path.exists()));
+        assert!(kept.exists());
     }
 }

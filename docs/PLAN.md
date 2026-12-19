@@ -1,6 +1,6 @@
 # Plan
 
-## Now: 0.1
+## Now: 0.2
 
 - [x] Parallel scanner that needs no administrator rights
 - [x] Real space on the drive: compression, hard links, links, online-only files, long paths
@@ -10,10 +10,11 @@
 - [x] Hidden space as its own block, so totals match what Windows says is used
 - [x] All drives scanned at the same time on start
 - [x] Recycle Bin and optional permanent deletion
+- [x] Selecting several files and folders and deleting them together
 - [x] Light and dark
 - [x] Installer, releases on GitHub and updates from within the app
 
-## Next: 0.2, instant scans
+## Next: 0.3, instant scans
 
 NTFS keeps a list of every file on the drive, the master file table. Reading that list directly
 instead of walking through folders is how WizTree scans a drive in seconds.
@@ -29,7 +30,6 @@ instead of walking through folders is how WizTree scans a drive in seconds.
 - [ ] Compare two scans: what grew since last month?
 - [ ] Search by name
 - [ ] Find duplicate files
-- [ ] Select several items at once
 - [ ] Terminal version on top of `diskah-core`
 - [ ] Linux and macOS. The scanner already works on Linux, the app does not
 

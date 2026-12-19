@@ -9,6 +9,7 @@ mod delete;
 mod drives;
 mod hidden;
 mod home;
+mod picked;
 mod results;
 mod scans;
 #[cfg(test)]
