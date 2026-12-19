@@ -825,7 +825,7 @@ dependencies = [
 
 [[package]]
 name = "diskah"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "diskah-core",
  "eframe",
@@ -846,7 +846,7 @@ dependencies = [
 
 [[package]]
 name = "diskah-core"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "rayon",
  "serde",
