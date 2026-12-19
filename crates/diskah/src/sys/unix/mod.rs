@@ -4,7 +4,7 @@ pub mod delete;
 pub mod hidden;
 pub mod update;
 
-use std::ffi::{CString, OsStr};
+use std::ffi::CString;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -48,7 +48,7 @@ pub fn run(command: &mut Command) -> io::Result<()> {
 /// A path the way it is written in addresses, with everything unusual as `%`
 /// and two digits.
 #[cfg(target_os = "linux")]
-pub fn percent_encode(path: &OsStr) -> String {
+pub fn percent_encode(path: &std::ffi::OsStr) -> String {
     let mut text = String::with_capacity(path.len());
     for &byte in path.as_bytes() {
         match byte {
@@ -75,7 +75,7 @@ mod tests {
     #[test]
     #[cfg(target_os = "linux")]
     fn odd_characters_in_paths_are_encoded() {
-        let encoded = percent_encode(OsStr::new("/home/me/100% ä#?.txt"));
+        let encoded = percent_encode("/home/me/100% ä#?.txt".as_ref());
         assert_eq!(encoded, "/home/me/100%25%20%C3%A4%23%3F.txt");
     }
 }

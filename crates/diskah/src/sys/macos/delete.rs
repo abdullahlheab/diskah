@@ -64,14 +64,20 @@ const RULES: Rules = Rules {
     plain,
 };
 
-/// In lower case, and for the system drive without the detour by which its
-/// second half can be reached as well.
+/// In lower case, and for the system drive without the detours by which some of
+/// it can be reached as well.
 fn plain(path: &Path) -> PathBuf {
     let path = match path.strip_prefix("/System/Volumes/Data") {
         Ok(rest) => Path::new("/").join(rest),
         Err(_) => path.to_owned(),
     };
-    PathBuf::from(path.to_string_lossy().to_lowercase())
+    let path = PathBuf::from(path.to_string_lossy().to_lowercase());
+    // Links, so what is in them is elsewhere, while they themselves are needed.
+    let is_link = |link| path.starts_with(link) && path != Path::new(link);
+    if ["/etc", "/tmp", "/var"].into_iter().any(is_link) {
+        return Path::new("/private").join(path.strip_prefix("/").unwrap_or(&path));
+    }
+    path
 }
 
 /// Moves all paths that have no error yet to the Trash.
@@ -111,7 +117,15 @@ mod tests {
 
     #[test]
     fn the_system_is_refused() {
-        for path in ["/System/Library", "/usr/bin/env", "/private/etc/hosts", "/LIBRARY/Apple/x"] {
+        for path in [
+            "/System/Library",
+            "/usr/bin/env",
+            "/private/etc/hosts",
+            "/etc/hosts",
+            "/LIBRARY/Apple/x",
+            "/tmp",
+            "/var",
+        ] {
             assert_eq!(refusal(Path::new(path)), Some(RULES.needed), "{path}");
         }
         for path in [
@@ -121,6 +135,7 @@ mod tests {
             "/System/Volumes/Data",
             "/System/Volumes/Data/Library",
             "/private/var",
+            "/var/folders",
         ] {
             assert!(refusal(Path::new(path)).is_some(), "{path}");
         }
@@ -128,6 +143,7 @@ mod tests {
             "/Applications/Some.app",
             "/Library/Caches/x",
             "/private/var/folders/x",
+            "/var/folders/x",
             "/System/Volumes/Data/Users/Shared/x",
             "/usr/local/x",
         ] {

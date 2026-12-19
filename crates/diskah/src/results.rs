@@ -30,7 +30,7 @@ const ROW_HEIGHT: f32 = 24.0;
 /// Reasons to leave the results screen.
 pub enum Exit {
     Home,
-    Rescan(PathBuf),
+    Rescan,
     OpenSettings,
 }
 
@@ -255,7 +255,7 @@ impl Results {
                 // Only scans of whole drives are still there on return.
                 let is_lost = match exit {
                     Exit::Home => drives::at(tree.root_path()).is_none(),
-                    Exit::Rescan(_) => true,
+                    Exit::Rescan => true,
                     Exit::OpenSettings => false,
                 };
                 if !is_lost || self.picked.items().is_empty() {
@@ -480,7 +480,7 @@ impl Results {
             actions.push(Action::Up);
         }
         if pressed(Modifiers::NONE, Key::F5) || pressed(Modifiers::COMMAND, Key::R) {
-            actions.push(Action::Leave(Exit::Rescan(self.scan.tree.root_path().to_owned())));
+            actions.push(Action::Leave(Exit::Rescan));
         }
         // The second ones are for keyboards without a Delete key, like on a Mac.
         let permanent = pressed(Modifiers::SHIFT, Key::Delete)
@@ -604,7 +604,7 @@ impl Results {
                     right.push(Action::Leave(Exit::OpenSettings));
                 }
                 if ui.button("Rescan").on_hover_text(RESCAN_KEY).clicked() {
-                    right.push(Action::Leave(Exit::Rescan(tree.root_path().to_owned())));
+                    right.push(Action::Leave(Exit::Rescan));
                 }
                 let total = tree.node(self.folder).weight(settings.metric);
                 ui.strong(format_size(total));

@@ -104,7 +104,7 @@ impl App {
                 },
                 Some(State::Ready { results, .. }) => match results.show(ui, &self.settings) {
                     Some(results::Exit::Home) => self.go_home(&ctx, None),
-                    Some(results::Exit::Rescan(folder)) => self.scan(&ctx, folder),
+                    Some(results::Exit::Rescan) => self.scan(&ctx, folder),
                     Some(results::Exit::OpenSettings) => self.settings_open = true,
                     None => {}
                 },
