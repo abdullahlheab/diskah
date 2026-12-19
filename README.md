@@ -60,7 +60,8 @@ Then run `diskah`, or `diskah D:\some\folder` to scan just one folder.
 | Double-click, <kbd>Enter</kbd> | Look inside a folder, or go to the folder a file is in |
 | Right-click | Open, show in Explorer, copy path, delete |
 | <kbd>Ctrl</kbd> | Press once to select several: from then on, every click adds |
-| <kbd>Ctrl</kbd>+<kbd>Z</kbd> | Take the last one out of the selection again |
+| <kbd>Ctrl</kbd>+click | Add to the selection, or take out what is already selected |
+| <kbd>Ctrl</kbd>+<kbd>Z</kbd> | Undo the last change to the selection |
 | Mouse wheel, <kbd>+</kbd> <kbd>-</kbd> | Zoom the map |
 | Drag | Move around when zoomed in |
 | <kbd>0</kbd> | Show the whole map again |
@@ -70,10 +71,10 @@ Then run `diskah`, or `diskah D:\some\folder` to scan just one folder.
 | <kbd>F5</kbd> | Scan again |
 
 While several items are selected, the bar at the bottom shows how many there are and how much space
-they take, next to the button that moves them all to the Recycle Bin. A click never takes anything
-out, not even a second click on the same item. Use <kbd>Ctrl</kbd>+<kbd>Z</kbd> or the right-click
-menu for that. Before anything is deleted, diskah lists everything, and you can still remove single
-items from that list.
+they take, next to the button that moves them all to the Recycle Bin. A plain click never takes
+anything out, not even a second click on the same item. Hold <kbd>Ctrl</kbd> and click an item to
+take it out, and press <kbd>Ctrl</kbd>+<kbd>Z</kbd> if that was a mistake. Before anything is
+deleted, diskah lists everything, and you can still remove single items from that list.
 
 ## Good to know
 

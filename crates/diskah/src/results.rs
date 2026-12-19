@@ -186,7 +186,8 @@ impl Results {
             }
             Action::Pick(id) => self.pick(settings, id),
             Action::TakeOut(id) => {
-                self.notice = None;
+                let text = format!("Took “{}” out. Ctrl+Z puts it back.", self.name(id));
+                self.notice = Some((text, false));
                 self.picked.take_out(id);
                 self.picked_changed(settings);
             }
@@ -308,7 +309,7 @@ impl Results {
         } else {
             match self.picked.add(&self.scan.tree, id) {
                 Added::Already if !starting => {
-                    format!("“{name}” is already selected. Right-click it to take it out.")
+                    format!("“{name}” is already selected. Ctrl+click takes it out.")
                 }
                 Added::Within(folder) => {
                     format!("“{name}” is already included in “{}”.", self.name(folder))
@@ -538,9 +539,15 @@ impl Results {
     /// What a click on a table row or a tile of the map does.
     fn click(&self, response: &Response, id: NodeId, actions: &mut Vec<Action>) {
         let picking = self.picked.is_on();
-        if response.double_clicked() {
+        if response.clicked() && self.ctrl.clicked_with_ctrl() {
+            // Every click counts, however fast they follow each other.
+            actions.push(match self.picked.contains(id) {
+                true => Action::TakeOut(id),
+                false => Action::Pick(id),
+            });
+        } else if response.double_clicked() {
             actions.push(Action::DoubleClick(id));
-        } else if response.clicked() && (picking || self.ctrl.clicked_with_ctrl()) {
+        } else if response.clicked() && picking {
             // A third click in a row hits whatever the double-click led to.
             if !response.triple_clicked() {
                 actions.push(Action::Pick(id));
@@ -692,7 +699,7 @@ impl Results {
                 None if items.is_empty() => {
                     ("Click everything you want to delete.", palette.ink_soft)
                 }
-                None => ("Click to add more. Ctrl+Z takes the last one back.", palette.ink_soft),
+                None => ("Click adds, Ctrl+click takes out, Ctrl+Z undoes.", palette.ink_soft),
             };
             ui.add(Label::new(RichText::new(text).color(color)).truncate());
         });
@@ -877,17 +884,23 @@ impl Results {
             let (id, before) = (tile.node, actions.len());
             let is_item = tile.content == Content::Item;
             self.click(&response, id, actions);
-            if let Some(Action::Pick(_)) = actions.get(before) {
-                let on_frame = response
-                    .interact_pointer_pos()
-                    .is_some_and(|pos| self.treemap.on_frame(&tile, pos, response.rect));
-                if !is_item {
-                    let text = "Zoom in with the mouse wheel to select small items one by one.";
-                    actions[before] = Action::Tell(text.to_owned());
-                } else if on_frame {
-                    let text = "To select a whole folder, click its name.";
-                    actions[before] = Action::Tell(text.to_owned());
+            let on_frame = response
+                .interact_pointer_pos()
+                .is_some_and(|pos| self.treemap.on_frame(&tile, pos, response.rect));
+            let unclear = match actions.get(before) {
+                Some(Action::Pick(_)) if !is_item => {
+                    Some("Zoom in with the mouse wheel to select small items one by one.")
                 }
+                Some(Action::Pick(_)) if on_frame => {
+                    Some("To select a whole folder, click its name.")
+                }
+                Some(Action::TakeOut(_)) if !is_item || on_frame => {
+                    Some("To take out a whole folder, Ctrl+click its name.")
+                }
+                _ => None,
+            };
+            if let Some(text) = unclear {
+                actions[before] = Action::Tell(text.to_owned());
             }
             if actions.len() > before {
                 self.scroll_to = Some(id);
@@ -1582,6 +1595,20 @@ mod tests {
         harness.run_steps(3);
     }
 
+    fn ctrl_click(harness: &mut Harness<'_, State>, label: &str) {
+        harness.get_by_label(label).click_modifiers(CTRL);
+        harness.run_steps(3);
+    }
+
+    fn ctrl_click_at(harness: &mut Harness<'_, State>, pos: egui::Pos2) {
+        harness.hover_at(pos);
+        for pressed in [true, false] {
+            let button = egui::PointerButton::Primary;
+            harness.event(egui::Event::PointerButton { pos, button, pressed, modifiers: CTRL });
+        }
+        harness.run_steps(3);
+    }
+
     fn click_at(harness: &mut Harness<'_, State>, pos: egui::Pos2) {
         harness.hover_at(pos);
         harness.drag_at(pos);
@@ -1660,10 +1687,6 @@ mod tests {
 
     #[test]
     fn ctrl_includes_what_was_clicked_before_but_not_where_one_came_from() {
-        let ctrl_click = |harness: &mut Harness<'_, State>, name: &str| {
-            harness.get_by_label(name).click_modifiers(CTRL);
-            harness.run_steps(3);
-        };
         let mut first = harness(sample(), Deleting::RecycleBin);
         click(&mut first, "notes");
         tap_ctrl(&mut first);
@@ -1672,8 +1695,12 @@ mod tests {
         let mut second = harness(sample(), Deleting::RecycleBin);
         click(&mut second, "notes");
         ctrl_click(&mut second, "movies");
-        ctrl_click(&mut second, "movies");
         assert_eq!(picked(&second), ["notes", "movies"]);
+
+        let mut same = harness(sample(), Deleting::RecycleBin);
+        click(&mut same, "notes");
+        ctrl_click(&mut same, "notes");
+        assert_eq!(picked(&same), ["notes"]);
 
         let mut third = harness(sample(), Deleting::RecycleBin);
         double_click(&mut third, "movies");
@@ -1682,6 +1709,44 @@ mod tests {
         assert!(third.state().results.selected.is_some());
         ctrl_click(&mut third, "notes");
         assert_eq!(picked(&third), ["notes"]);
+    }
+
+    #[test]
+    fn only_ctrl_and_a_click_takes_out_what_is_selected() {
+        let mut harness = harness(sample(), Deleting::RecycleBin);
+        for name in ["notes", "movies", "backup.zip"] {
+            ctrl_click(&mut harness, name);
+        }
+        ctrl_click(&mut harness, "movies");
+        assert_eq!(picked(&harness), ["notes", "backup.zip"]);
+        assert_eq!(notice(&harness), "Took “movies” out. Ctrl+Z puts it back.");
+        undo(&mut harness);
+        assert_eq!(picked(&harness), ["notes", "movies", "backup.zip"]);
+
+        click(&mut harness, "movies");
+        assert_eq!(picked(&harness), ["notes", "movies", "backup.zip"]);
+        assert_eq!(notice(&harness), "“movies” is already selected. Ctrl+click takes it out.");
+
+        for name in ["notes", "movies", "backup.zip"] {
+            ctrl_click(&mut harness, name);
+        }
+        assert!(picked(&harness).is_empty() && is_picking(&harness));
+        ctrl_click(&mut harness, "notes");
+        assert_eq!(picked(&harness), ["notes"]);
+    }
+
+    #[test]
+    fn fast_clicks_with_ctrl_each_count_and_open_nothing() {
+        let mut harness = harness(sample(), Deleting::RecycleBin);
+        harness.ctx.options_mut(|o| o.input_options.max_double_click_delay = 10.0);
+        for (clicks, expected) in [(2, vec![]), (3, vec!["movies"]), (1, vec![])] {
+            for _ in 0..clicks {
+                harness.get_by_label("movies").click_modifiers(CTRL);
+            }
+            harness.run_steps(3);
+            assert_eq!(picked(&harness), expected);
+            assert_eq!(harness.state().results.folder, ROOT);
+        }
     }
 
     #[test]
@@ -1714,7 +1779,7 @@ mod tests {
             for label in [
                 "1 selected, 50 B",
                 "Clear",
-                "Click to add more. Ctrl+Z takes the last one back.",
+                "Click adds, Ctrl+click takes out, Ctrl+Z undoes.",
                 "Delete 1 item permanently…",
                 "Move 1 item to Recycle Bin…",
             ] {
@@ -1790,6 +1855,13 @@ mod tests {
         assert_eq!(notice(&harness), "To select a whole folder, click its name.");
         click_at(&mut harness, movies.center_top() + vec2(0.0, 8.0));
         assert_eq!(picked(&harness), ["backup.zip", "movies"]);
+
+        ctrl_click_at(&mut harness, movies.left_bottom() + vec2(1.0, -40.0));
+        assert_eq!(picked(&harness), ["backup.zip", "movies"]);
+        assert_eq!(notice(&harness), "To take out a whole folder, Ctrl+click its name.");
+        ctrl_click_at(&mut harness, movies.center_top() + vec2(0.0, 8.0));
+        assert_eq!(picked(&harness), ["backup.zip"]);
+        undo(&mut harness);
 
         let index = tile(&harness, "Index").1;
         click_at(&mut harness, index.center());

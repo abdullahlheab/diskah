@@ -3,8 +3,8 @@
 use diskah_core::{NodeId, Tree};
 use eframe::egui::{Event, InputState, Key, Modifiers};
 
-/// The items picked so far. While it is on, every click adds something and
-/// none takes anything away, so that a slip of the mouse loses nothing.
+/// The items picked so far. While it is on, a plain click only ever adds, so
+/// that a slip of the mouse loses nothing.
 #[derive(Default)]
 pub struct Picked {
     on: bool,
