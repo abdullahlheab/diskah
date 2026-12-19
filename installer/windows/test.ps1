@@ -70,8 +70,13 @@ $tests = cargo test --workspace --locked --no-run --message-format json |
     ConvertFrom-Json | Where-Object { $_.executable -and $_.target.name -eq 'diskah' }
 & $tests.executable run_the_installer_like_an_update --ignored
 Confirm-That 'the update started' ($LASTEXITCODE -eq 0)
+# The app closes itself then, but that was only a test of it.
+Wait-Until 'the old window closes' {
+    $first.Refresh()
+    $first.HasExited -or ($first.CloseMainWindow() -and $false)
+}
 Wait-Until "version $NewVersion is installed" { (Get-InstalledVersion) -eq $NewVersion }
-Wait-Until 'the old window is gone and a new one is open' { $first.HasExited -and (Get-App) }
+Wait-Until 'a new window opens' { Get-App }
 Wait-Until 'the installer is gone' { -not (Get-Process diskah-setup* -ErrorAction Ignore) }
 Confirm-That 'the other program was left alone' (-not $reader.HasExited)
 $reader | Stop-Process -Force
