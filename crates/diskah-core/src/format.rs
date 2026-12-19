@@ -1,15 +1,21 @@
-/// Formats bytes the way Windows Explorer does: 1 KB is 1024 bytes, and three
-/// significant digits are shown.
+/// Formats bytes with three significant digits, so that they match what the
+/// system shows: 1 KB is 1024 bytes in Windows Explorer, but 1000 in Finder and
+/// most file managers on Linux.
 pub fn format_size(bytes: u64) -> String {
+    format_in_steps(bytes, if cfg!(windows) { 1024 } else { 1000 })
+}
+
+fn format_in_steps(bytes: u64, step: u32) -> String {
     const UNITS: [&str; 6] = ["KB", "MB", "GB", "TB", "PB", "EB"];
-    if bytes < 1024 {
+    if bytes < step.into() {
         return format!("{bytes} B");
     }
-    let mut value = bytes as f64 / 1024.0;
+    let step = f64::from(step);
+    let mut value = bytes as f64 / step;
     let mut unit = 0;
     // 999.5 would print as "1000", so move on to the next unit first.
     while value >= 999.5 && unit < UNITS.len() - 1 {
-        value /= 1024.0;
+        value /= step;
         unit += 1;
     }
     let decimals = match value {
@@ -55,7 +61,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn sizes() {
+    fn sizes_in_steps_of_1024() {
         for (bytes, expected) in [
             (0, "0 B"),
             (1023, "1023 B"),
@@ -66,7 +72,20 @@ mod tests {
             (1023 * 1024, "1.00 MB"),
             (u64::MAX, "16.0 EB"),
         ] {
-            assert_eq!(format_size(bytes), expected);
+            assert_eq!(format_in_steps(bytes, 1024), expected);
+        }
+    }
+
+    #[test]
+    fn sizes_in_steps_of_1000() {
+        for (bytes, expected) in [
+            (999, "999 B"),
+            (1000, "1.00 KB"),
+            (343_073_095_680, "343 GB"),
+            (999_500, "1.00 MB"),
+            (u64::MAX, "18.4 EB"),
+        ] {
+            assert_eq!(format_in_steps(bytes, 1000), expected);
         }
     }
 

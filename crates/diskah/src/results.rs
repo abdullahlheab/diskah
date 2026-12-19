@@ -1672,7 +1672,8 @@ mod tests {
             click(&mut harness, name);
         }
         assert_eq!(picked(&harness), ["notes", "movies", "backup.zip"]);
-        assert!(harness.query_by_label("3 selected, 1.32 KB").is_some());
+        let selected = format!("3 selected, {}", format_size(1350));
+        assert!(harness.query_by_label(&selected).is_some());
         assert!(harness.query_by_label(&format!("Move 3 items to {BIN}…")).is_some());
 
         click(&mut harness, "movies");
@@ -1958,7 +1959,8 @@ mod tests {
         harness.key_press(Key::Delete);
         harness.run_steps(3);
         assert!(harness.query_by_label(&format!("Move 3 items to the {BIN}?")).is_some());
-        assert!(harness.query_by_label("1.32 KB, 4 files").is_some());
+        let total = format!("{}, 4 files", format_size(1350));
+        assert!(harness.query_by_label(&total).is_some());
         let listed = |harness: &Harness<'_, State>| -> Vec<String> {
             let results = &harness.state().results;
             let items = results.question.iter().flat_map(|question| &question.items);
