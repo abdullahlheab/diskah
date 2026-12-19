@@ -15,7 +15,8 @@ colour says what kind of file it is.
 - **All drives at once.** Every drive is scanned as soon as diskah starts, side by side, so each is
   ready by the time you open it.
 - **Honest sizes.** Counts the space files really take on the drive: compressed and sparse files at
-  their true size, hard links once, files that are only in OneDrive or iCloud as nothing.
+  their true size, hard links and a Mac's space-saving copies once, files that are only in OneDrive
+  or iCloud as nothing.
 - **Nothing missing.** Space that ordinary programs cannot look into gets its own striped block, so
   the total for a drive matches what the system says is used.
 - **Three ways in.** Browse folder by folder, list the 500 largest files, or pick a file type and see

@@ -60,6 +60,6 @@ mod tests {
             println!("  {}", scan.tree.path(id).display());
         }
         let share = seen as f64 / used as f64;
-        assert!((0.8..1.05).contains(&share), "{share}");
+        assert!((0.85..1.03).contains(&share), "{share}");
     }
 }

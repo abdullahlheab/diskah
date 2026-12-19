@@ -79,11 +79,20 @@ mod linux {
     pub(super) fn is_online_only(_: &fs::Metadata) -> bool {
         false
     }
+
+    /// Some file systems have these, but finding out takes too long.
+    pub(super) fn clone_id(_: &Path, _: &OsStr, _: &fs::Metadata) -> Option<u64> {
+        None
+    }
 }
 
 #[cfg(target_os = "macos")]
 mod macos {
+    use std::mem;
     use std::os::macos::fs::MetadataExt as _;
+    use std::os::unix::ffi::OsStrExt;
+
+    use libc::{c_void, dev_t};
 
     use super::*;
 
@@ -124,13 +133,59 @@ mod macos {
         const SF_DATALESS: u32 = 0x4000_0000;
         meta.st_flags() & SF_DATALESS != 0
     }
+
+    /// The same for all copies of a file that share their space, which is how
+    /// macOS copies files on the same drive.
+    ///
+    /// Small files are left out, since asking takes time and they matter little.
+    pub(super) fn clone_id(folder: &Path, name: &OsStr, meta: &fs::Metadata) -> Option<u64> {
+        const SMALL: u64 = 64 << 10;
+        /// What the system fills in.
+        #[repr(C)]
+        struct Reply {
+            length: u32,
+            /// Unlike the usual number, different for both halves of the drive.
+            device: dev_t,
+            id: u64,
+        }
+
+        if meta.blocks() * 512 < SMALL {
+            return None;
+        }
+        let mut path = folder.join(name).as_os_str().as_bytes().to_vec();
+        path.push(0);
+        let mut wanted = libc::attrlist {
+            bitmapcount: libc::ATTR_BIT_MAP_COUNT,
+            reserved: 0,
+            commonattr: 0,
+            volattr: 0,
+            dirattr: 0,
+            fileattr: 0,
+            forkattr: libc::ATTR_CMNEXT_REALDEVID | libc::ATTR_CMNEXT_CLONEID,
+        };
+        let mut reply = Reply { length: 0, device: 0, id: 0 };
+        // SAFETY: the path is null-terminated, and the system writes no more
+        // than the size given.
+        let status = unsafe {
+            libc::getattrlist(
+                path.as_ptr().cast(),
+                (&raw mut wanted).cast::<c_void>(),
+                (&raw mut reply).cast::<c_void>(),
+                mem::size_of::<Reply>(),
+                libc::FSOPT_NOFOLLOW | libc::FSOPT_ATTR_CMN_EXTENDED,
+            )
+        };
+        // Drives in other formats have no such thing.
+        let complete = status == 0 && reply.length as usize == mem::size_of::<Reply>();
+        (complete && reply.id != 0).then(|| super::spread(reply.id, reply.device as u64))
+    }
 }
 
 pub(crate) fn list(folder: &Folder, volume: &Volume, out: &mut Listing) -> io::Result<()> {
     #[cfg(target_os = "linux")]
-    use linux::is_online_only;
+    use linux::{clone_id, is_online_only};
     #[cfg(target_os = "macos")]
-    use macos::is_online_only;
+    use macos::{clone_id, is_online_only};
 
     let device = fs::metadata(&folder.0)?.dev();
     let mut first_error = None;
@@ -157,12 +212,20 @@ pub(crate) fn list(folder: &Folder, volume: &Volume, out: &mut Listing) -> io::R
         if is_online_only(&meta) {
             flags.insert(Flags::ONLINE_ONLY);
         }
+        let mut file_id = 0;
+        if meta.is_file() {
+            if let Some(id) = clone_id(&folder.0, &name, &meta) {
+                file_id = id;
+            } else if meta.nlink() > 1 {
+                file_id = spread(meta.ino(), meta.dev());
+            }
+        }
         let entry = Entry {
             name_len: 0,
             size: if is_dir { 0 } else { meta.len() },
             allocated: if is_dir { 0 } else { meta.blocks() * 512 },
             modified: meta.mtime().clamp(0, i64::from(u32::MAX)) as u32,
-            file_id: if !is_dir && meta.nlink() > 1 { file_id(&meta) } else { 0 },
+            file_id,
             flags,
         };
         out.push(&name, entry);
@@ -171,9 +234,9 @@ pub(crate) fn list(folder: &Folder, volume: &Volume, out: &mut Listing) -> io::R
 }
 
 /// Different for every file, though parts of a drive can number theirs alike.
-fn file_id(meta: &fs::Metadata) -> u64 {
+fn spread(id: u64, device: u64) -> u64 {
     const SPREAD: u64 = 0x9e37_79b9_7f4a_7c15;
-    (meta.ino() ^ meta.dev().wrapping_mul(SPREAD)).max(1)
+    (id ^ device.wrapping_mul(SPREAD)).max(1)
 }
 
 #[cfg(test)]

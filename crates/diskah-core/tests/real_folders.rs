@@ -100,6 +100,23 @@ fn hard_links_take_space_once() {
     assert_eq!(tree.node(ROOT).allocated, tree.node(original).allocated);
 }
 
+/// Copying a file on a Mac makes a clone: no second copy of what is in it.
+#[test]
+#[cfg(target_os = "macos")]
+fn clones_take_space_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = |name: &str| dir.path().join(name);
+    fs::write(path("original"), vec![1; 200_000]).unwrap();
+    fs::copy(path("original"), path("copy")).unwrap();
+    fs::write(path("other"), vec![1; 200_000]).unwrap();
+
+    let tree = scan_ok(dir.path()).tree;
+    let space = |name: &str| tree.node(find(&tree, name)).allocated;
+    assert!(space("other") >= 200_000);
+    assert_eq!(space("original") + space("copy"), space("other"));
+    assert_eq!(space("original").min(space("copy")), 0);
+}
+
 #[test]
 fn links_to_folders_are_listed_but_not_entered() {
     let dir = tempfile::tempdir().unwrap();

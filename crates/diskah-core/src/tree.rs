@@ -14,7 +14,7 @@ pub const ROOT: NodeId = 0;
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum Metric {
     /// Space really taken on the drive. Online-only cloud files count as
-    /// nothing, and data shared by several hard links counts once.
+    /// nothing, and data shared by several hard links or clones counts once.
     #[default]
     OnDisk,
     /// File length, as if every file were stored in full.
@@ -30,7 +30,7 @@ impl Flags {
     pub const LINK: Flags = Flags(1 << 1);
     /// Folder that could not be listed, or only in part.
     pub const UNREADABLE: Flags = Flags(1 << 2);
-    /// Another name for a file already counted elsewhere in this tree.
+    /// Another name or a clone of a file already counted elsewhere in this tree.
     pub const EXTRA_LINK: Flags = Flags(1 << 3);
     /// Cloud file whose contents are not stored on this PC.
     pub const ONLINE_ONLY: Flags = Flags(1 << 4);
@@ -106,8 +106,8 @@ pub(crate) struct Entry {
     pub size: u64,
     pub allocated: u64,
     pub modified: u32,
-    /// Identifies the underlying file on its volume. Zero when hard links are
-    /// impossible or already ruled out.
+    /// Identifies the underlying file on its volume. Zero when hard links and
+    /// clones are impossible or already ruled out.
     pub file_id: u64,
     pub flags: Flags,
 }

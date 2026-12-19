@@ -75,5 +75,14 @@ wait_until 'the new version opens' is_another "$old"
 wait_until 'nothing is left behind' is_clean
 sleep 5
 screencapture -x "$pictures/mac-updated.png"
+updated=$(window)
+kill "$updated"
+wait_until 'the new version has closed' is_gone "$updated"
+
+echo 'Using it'
+open "$app" --args /usr/share
+wait_until 'the window opens' is_open
+sleep 10
+screencapture -x "$pictures/mac-results.png"
 kill "$(window)"
 rm -rf "$app"

@@ -76,11 +76,13 @@ echo 'Using it'
 window=$(windows)
 xdotool mousemove --window "$window" 600 170 click 1
 sleep 3
-import -window root "$pictures/linux-results.png"
+import -window root "$pictures/linux-drive.png"
 kill "$(xdotool getwindowpid "$window")"
 wait_until 'nothing is mounted any more' is_not_mounted
 
 echo 'Starting without the means to mount'
-"$app" --appimage-extract-and-run > "$pictures/extracted.log" 2>&1 &
+"$app" --appimage-extract-and-run /usr/lib > "$pictures/extracted.log" 2>&1 &
 wait_until 'the window opens' is_open
+sleep 10
+import -window root "$pictures/linux-results.png"
 kill "$(xdotool getwindowpid "$(windows)")"
