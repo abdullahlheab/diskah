@@ -1,6 +1,6 @@
 # diskah
 
-See what is taking up space on your drives.
+See what is taking up space on your drives. For Windows, macOS and Linux.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/dark.png">
@@ -10,55 +10,89 @@ See what is taking up space on your drives.
 Every rectangle is a file, as big as its share of the space, inside the folders it sits in. The
 colour says what kind of file it is.
 
-- **Fast.** 1.46 million files on an NVMe drive take about 10 seconds, or a little under a minute
-  the first time, before Windows has the folders in memory. No administrator rights needed.
+- **Fast.** On Windows, 1.46 million files on an NVMe drive take about 10 seconds, or a little under
+  a minute the first time, before the folders are in memory. No administrator rights needed.
 - **All drives at once.** Every drive is scanned as soon as diskah starts, side by side, so each is
   ready by the time you open it.
 - **Honest sizes.** Counts the space files really take on the drive: compressed and sparse files at
-  their true size, hard links once, online-only OneDrive files as nothing.
+  their true size, hard links once, files that are only in OneDrive or iCloud as nothing.
 - **Nothing missing.** Space that ordinary programs cannot look into gets its own striped block, so
-  the total for a drive matches what Windows says is used.
+  the total for a drive matches what the system says is used.
 - **Three ways in.** Browse folder by folder, list the 500 largest files, or pick a file type and see
   where all of it is.
 - **Down to the smallest file.** Files too small to draw are merged into one block. Zoom in and the
   block splits up into single files, each still in its place.
 - **Clean up in one go.** Press Ctrl once and every click adds a file or folder to the selection.
-  Then move it all to the Recycle Bin together.
-- **Careful deleting.** To the Recycle Bin by default. The settings can turn deleting off, or add
-  permanent deletion. Windows itself, whole drives and your user folder are always refused.
+  Then move it all to the Recycle Bin or Trash together.
+- **Careful deleting.** To the Recycle Bin or Trash by default. The settings can turn deleting off,
+  or add permanent deletion. The system itself, whole drives and your user folder are always
+  refused.
 
 ![The same drive with all .pak files highlighted](docs/images/file-types.png)
 
 ## Getting it
 
-**[Download diskah-setup.exe](https://github.com/abdullahlheab/diskah/releases/latest/download/diskah-setup.exe)**
-for Windows 10 or 11 and open it. It installs for your account only, so it needs no administrator
-rights, and you can remove it in the Windows settings like any other app.
+| | |
+|---|---|
+| Windows 10 or 11 | **[diskah-setup.exe](https://github.com/abdullahlheab/diskah/releases/latest/download/diskah-setup.exe)** |
+| macOS 11 or newer, Apple and Intel | **[diskah-mac.dmg](https://github.com/abdullahlheab/diskah/releases/latest/download/diskah-mac.dmg)** |
+| Linux, 64-bit Intel and AMD | **[diskah-linux-x86_64.AppImage](https://github.com/abdullahlheab/diskah/releases/latest/download/diskah-linux-x86_64.AppImage)** |
 
-The installer is not signed, because certificates for that cost money every year. Windows may
-therefore say that it protected your PC. If you trust this download, choose **More info**, then
-**Run anyway**.
+None of them is signed, because certificates for that cost money every year. Windows and macOS
+therefore warn you the first time. Below is how to open diskah anyway, if you trust the download.
 
-To get a newer version, open **Settings** in diskah and press **Check for updates**.
+To get a newer version on any of them, open **Settings** in diskah and press **Check for updates**.
+
+### Windows
+
+Open the file. If Windows says that it protected your PC, choose **More info**, then **Run anyway**.
+It installs for your account only, so it needs no administrator rights, and you can remove it in the
+Windows settings like any other app.
+
+### macOS
+
+1. Open the file and drag diskah onto **Applications**.
+2. Open diskah from there. macOS refuses, and you close that message.
+3. Go to **System Settings**, **Privacy & Security**, scroll down, and press **Open Anyway** next to
+   the line about diskah. On macOS 14 or older you can instead right-click diskah and choose **Open**.
+
+macOS then asks whether diskah may look into your Documents, Downloads and so on. To answer once for
+everything, and to see what it would otherwise leave out, turn diskah on under **Privacy &
+Security**, **Full Disk Access**. Since diskah is not signed, macOS may ask again after an update.
+
+### Linux
+
+Allow the file to run, either in its properties or like this, and open it:
+
+```sh
+chmod +x diskah-linux-x86_64.AppImage
+./diskah-linux-x86_64.AppImage
+```
+
+It needs a system from 2022 or newer, such as Ubuntu 22.04 or Debian 12. If it does not start, for
+example because your system lacks FUSE, add `--appimage-extract-and-run` to the second line. There is
+nothing to install, so to remove diskah, delete the file.
 
 ### Building it yourself
 
-You need [Rust](https://rustup.rs) 1.95 or newer, and the Visual Studio Build Tools that the Rust
-installer offers to set up.
+You need [Rust](https://rustup.rs) 1.95 or newer and a C compiler. On Windows that is the Visual
+Studio Build Tools, which the Rust installer offers to set up, and on a Mac `xcode-select --install`.
 
-```powershell
+```sh
 cargo install --git https://github.com/abdullahlheab/diskah diskah
 ```
 
-Then run `diskah`, or `diskah D:\some\folder` to scan just one folder.
+Then run `diskah`, or `diskah some/folder` to scan just one folder.
 
 ## Using it
+
+On a Mac, use <kbd>Cmd</kbd> wherever it says <kbd>Ctrl</kbd> here.
 
 | | |
 |---|---|
 | Click | Select |
 | Double-click, <kbd>Enter</kbd> | Look inside a folder, or go to the folder a file is in |
-| Right-click | Open, show in Explorer, copy path, delete |
+| Right-click | Open, show in Explorer or Finder, copy path, delete |
 | <kbd>Ctrl</kbd> | Press once to select several: from then on, every click adds |
 | <kbd>Ctrl</kbd>+click | Add to the selection, or take out what is already selected |
 | <kbd>Ctrl</kbd>+<kbd>Z</kbd> | Undo the last change to the selection |
@@ -68,10 +102,10 @@ Then run `diskah`, or `diskah D:\some\folder` to scan just one folder.
 | <kbd>Backspace</kbd> | Up one folder |
 | <kbd>↑</kbd> <kbd>↓</kbd> | Move through the list |
 | <kbd>Del</kbd>, <kbd>Shift</kbd>+<kbd>Del</kbd> | Delete, after asking. The second is permanent, if allowed in the settings |
-| <kbd>F5</kbd> | Scan again |
+| <kbd>F5</kbd>, on a Mac <kbd>Cmd</kbd>+<kbd>R</kbd> | Scan again |
 
 While several items are selected, the bar at the bottom shows how many there are and how much space
-they take, next to the button that moves them all to the Recycle Bin. A plain click never takes
+they take, next to the button that moves them all to the bin. A plain click never takes
 anything out, not even a second click on the same item. Hold <kbd>Ctrl</kbd> and click an item to
 take it out, and press <kbd>Ctrl</kbd>+<kbd>Z</kbd> if that was a mistake. Before anything is
 deleted, diskah lists everything, and you can still remove single items from that list.
@@ -86,23 +120,26 @@ deleted, diskah lists everything, and you can still remove single items from tha
   rest is restore points and folders that only administrators may read, and diskah cannot tell those
   apart. The block appears when you scan a whole NTFS drive, and nothing in it can be deleted from
   diskah.
+- "Not visible" is the same on macOS and Linux: what is in use minus what diskah could read. It is
+  mostly folders of the system and of other people, and on a Mac also snapshots.
 - Windows sometimes lists an old size for a file that has been changed but not opened since. diskah
   shows what Windows lists, since opening every file to check would be many times slower.
 - Links to other folders are shown but not followed, so nothing is counted twice.
 - It only uses the internet when you press **Check for updates**, to ask GitHub for the newest
   version. Nothing about you or your files is sent.
-- It never causes OneDrive to download anything.
+- It never causes OneDrive or iCloud to download anything.
 
 ## The code
 
 | | |
 |---|---|
 | [`crates/diskah-core`](crates/diskah-core) | Scanning, sizes and treemap layout. No interface, and never changes a file. |
-| [`crates/diskah`](crates/diskah) | The Windows app, built with [egui](https://github.com/emilk/egui). |
+| [`crates/diskah`](crates/diskah) | The app, built with [egui](https://github.com/emilk/egui). What differs between Windows, macOS and Linux is in `src/sys`. |
+| [`installer`](installer) | What turns the program into the downloads above, and tests them. |
 
-```powershell
-cargo run --release                                     # the app
-cargo run --release -p diskah-core --example scan D:\   # just a summary in the terminal
+```sh
+cargo run --release                                            # the app
+cargo run --release -p diskah-core --example scan some/folder  # just a summary in the terminal
 cargo test --workspace
 ```
 

@@ -7,12 +7,13 @@
 - [x] Treemap with nested folders, merged small files and highlighting by kind or type
 - [x] Zooming into the treemap, down to single small files
 - [x] Contents, largest files and file types
-- [x] Hidden space as its own block, so totals match what Windows says is used
+- [x] Hidden space as its own block, so totals match what the system says is used
 - [x] All drives scanned at the same time on start
-- [x] Recycle Bin and optional permanent deletion
+- [x] Recycle Bin or Trash and optional permanent deletion
 - [x] Selecting several files and folders and deleting them together
+- [x] macOS and Linux
 - [x] Light and dark
-- [x] Installer, releases on GitHub and updates from within the app
+- [x] Downloads for each system, releases on GitHub and updates from within the app
 
 ## Next: 0.3, instant scans
 
@@ -31,15 +32,22 @@ instead of walking through folders is how WizTree scans a drive in seconds.
 - [ ] Search by name
 - [ ] Find duplicate files
 - [ ] Terminal version on top of `diskah-core`
-- [ ] Linux and macOS. The scanner already works on Linux, the app does not
+- [ ] Linux on ARM
+- [ ] Signed downloads, so that Windows and macOS open them without a warning
 
 ## Decisions
 
-**Own directory walker.** It asks Windows for whole folders at a time, including the space each file
+**Own directory walker.** On Windows it asks for whole folders at a time, including the space each file
 takes and its hard-link identity. The usual libraries need an extra system call per file for that.
 
 **Four colours.** More than three hues plus grey can no longer be told apart by colour-blind people
 when any two can end up side by side, as they do in a treemap. The file types list has the detail.
 
-**Windows does the deleting.** Deletion goes through the same Windows component Explorer uses, so
-restoring from the Recycle Bin works as usual. Windows asks first if something would not fit in it.
+**The system does the deleting.** On Windows and macOS, deletion goes through the same component that
+Explorer and Finder use, so putting things back works as usual. Windows asks first if something would
+not fit in the Recycle Bin. Linux has no such component, so diskah follows the
+[Trash specification](https://specifications.freedesktop.org/trash-spec/latest/) that file managers
+share.
+
+**One folder per system.** Everything that differs between Windows, macOS and Linux is in
+`crates/diskah/src/sys`, behind the same functions, so that the rest of the app rarely has to care.

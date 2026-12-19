@@ -17,11 +17,15 @@
    ```
 
 GitHub then runs the [release workflow](../.github/workflows/release.yml). It runs all tests, builds
-the installer, installs it on a fresh computer, updates an older version to it, uninstalls it, and
-only then publishes it. From that moment **Check for updates** finds it.
+the downloads for Windows, macOS and Linux, starts each on a fresh computer, updates an older version
+to it, and only then publishes all three together. From that moment **Check for updates** finds them.
+
+Copies of diskah that are already out there look for the downloads by name, so `diskah-setup.exe`,
+`diskah-mac.dmg` and `diskah-linux-x86_64.AppImage` must never be renamed.
 
 If something fails, nothing is published. Fix it, delete the tag with
 `git push --delete origin v0.3.0` and `git tag -d v0.3.0`, and start again from step 2.
 
-To try the installer without publishing anything, start the workflow by hand on GitHub under
-**Actions**, **Release**, **Run workflow**. The installer is attached to the finished run.
+To try the downloads without publishing anything, start the workflow by hand on GitHub under
+**Actions**, **Release**, **Run workflow**. They are attached to the finished run, along with
+pictures of diskah running on macOS and Linux.
