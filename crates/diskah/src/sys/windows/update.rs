@@ -30,7 +30,7 @@ pub fn install(installer: &[u8]) -> Result<(), String> {
         let path = folder.join(INSTALLER);
         fs::write(&path, installer)?;
         // Shows how far it is, but asks nothing. `/relaunch` is our own.
-        let quiet = ["/SP-", "/SILENT", "/NORESTART", "/CLOSEAPPLICATIONS", "/relaunch=1"];
+        let quiet = ["/SP-", "/SILENT", "/NORESTART", "/relaunch=1"];
         Command::new(path).args(quiet).spawn().map(drop)
     };
     start().map_err(|error| format!("The update could not be started: {error}"))

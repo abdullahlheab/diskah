@@ -27,10 +27,12 @@ SetupIconFile=..\..\crates\diskah\assets\icon.ico
 WizardStyle=modern dynamic
 Compression=lzma2/max
 SolidCompression=yes
-; An open program cannot be replaced, so this asks diskah to close, and ends it if
-; that has not worked within a few seconds.
-CloseApplications=force
-RestartApplications=no
+; Windows' own way of closing what is in the way would also close other programs
+; that only happen to read diskah.exe, even Explorer or a virus scanner. So this
+; waits for diskah to close instead, see PrepareToInstall. Versions up to 0.2.0
+; ask for it when they update themselves, which is why no file may match either.
+CloseApplications=no
+CloseApplicationsFilterExcludes=*
 OutputDir=output
 OutputBaseFilename=diskah-setup
 
@@ -70,6 +72,26 @@ begin
       Stream.Free;
     except
       Result := True;
+    end;
+end;
+
+{ An update starts while the app is still closing itself. }
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+var
+  Patience: Integer;
+begin
+  Result := '';
+  Patience := 3000;
+  if IsUpdate then
+    Patience := 15000;
+  while IsOpen do
+    if Patience > 0 then begin
+      Sleep(100);
+      Patience := Patience - 100;
+    end else if SuppressibleMsgBox('diskah is still open. Close it, then press OK to install the new version.',
+      mbError, MB_OKCANCEL, IDCANCEL) <> IDOK then begin
+      Result := 'The new version was not installed, because diskah is still open.';
+      Exit;
     end;
 end;
 

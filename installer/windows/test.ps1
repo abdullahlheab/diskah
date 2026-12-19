@@ -48,6 +48,22 @@ Confirm-That 'it did not start by itself' (-not (Get-Process diskah -ErrorAction
 Write-Host "Updating to $NewVersion while it is open"
 $first = Start-Process $app -PassThru
 Wait-Until 'the window opens' { Get-App }
+# As versions up to 0.2.0 do it, which want everything closed that is in the way.
+$setup = Start-Process $New ($silent + '/CLOSEAPPLICATIONS') -Wait -PassThru
+Confirm-That 'it is not replaced while it is open' ($setup.ExitCode -and
+    -not $first.HasExited -and (Get-InstalledVersion) -eq $OldVersion)
+
+# Virus scanners and others read programs too, and are none of the installer's business.
+$env:READ = $app
+$env:READING = "$env:TEMP\diskah-is-being-read"
+$reader = Start-Process pwsh -PassThru -WindowStyle Hidden '-NoProfile', '-Command', @'
+$file = [IO.File]::Open($env:READ, 'Open', 'Read', 'Read')
+New-Item $env:READING
+Start-Sleep 5
+$file.Close()
+Start-Sleep 600
+'@
+Wait-Until 'another program reads it' { Test-Path $env:READING }
 $env:DISKAH_SETUP = (Resolve-Path $New).Path
 # Not with `cargo test`, which ends every program that the test has started.
 $tests = cargo test --workspace --locked --no-run --message-format json |
@@ -57,6 +73,9 @@ Confirm-That 'the update started' ($LASTEXITCODE -eq 0)
 Wait-Until "version $NewVersion is installed" { (Get-InstalledVersion) -eq $NewVersion }
 Wait-Until 'the old window is gone and a new one is open' { $first.HasExited -and (Get-App) }
 Wait-Until 'the installer is gone' { -not (Get-Process diskah-setup* -ErrorAction Ignore) }
+Confirm-That 'the other program was left alone' (-not $reader.HasExited)
+$reader | Stop-Process -Force
+Remove-Item $env:READING
 
 Write-Host 'Uninstalling'
 $uninstaller = "$folder\unins000.exe"
