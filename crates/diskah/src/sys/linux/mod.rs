@@ -64,16 +64,20 @@ fn detached(command: &mut Command) -> &mut Command {
 #[cfg(test)]
 mod tests {
     use std::fs;
-    use std::os::fd::AsRawFd;
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 
     use super::*;
 
     #[test]
     fn programs_take_no_open_files_along() {
         let file = tempfile::tempfile().unwrap();
+        // A second one that programs would inherit, with a number so high that
+        // `ls` has no file of its own there.
+        // SAFETY: the file is open, and nothing else owns the second one.
+        let file =
+            unsafe { OwnedFd::from_raw_fd(libc::fcntl(file.as_raw_fd(), libc::F_DUPFD, 200)) };
         let number = file.as_raw_fd();
-        // SAFETY: the file is open.
-        unsafe { libc::fcntl(number, libc::F_SETFD, 0) };
+        assert!(number >= 200);
         let mut list = Command::new("ls");
         list.arg("/proc/self/fd");
         let open = |command: &mut Command| {

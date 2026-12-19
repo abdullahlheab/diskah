@@ -83,7 +83,7 @@ mod linux {
 
 #[cfg(target_os = "macos")]
 mod macos {
-    use std::os::macos::fs::MetadataExt;
+    use std::os::macos::fs::MetadataExt as _;
 
     use super::*;
 

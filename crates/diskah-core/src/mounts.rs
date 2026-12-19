@@ -79,6 +79,6 @@ broken
 
     #[test]
     fn the_root_is_mounted() {
-        assert_eq!(mounts().iter().filter(|mount| mount.path == PathBuf::from("/")).count(), 1);
+        assert_eq!(mounts().iter().filter(|mount| mount.path.parent().is_none()).count(), 1);
     }
 }
