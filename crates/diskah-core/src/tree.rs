@@ -62,7 +62,8 @@ pub struct Node {
     child_count: u32,
     /// Files at or below this node.
     pub files: u32,
-    /// Last change, in seconds since 1970. Zero when unknown.
+    /// Last change, in seconds since 1970. Zero when unknown. For folders, the
+    /// latest change of anything inside.
     pub modified: u32,
     name_start: u32,
     name_len: u16,
@@ -230,21 +231,19 @@ impl Tree {
         }
     }
 
-    /// Adds every node's size to its parent's.
+    /// Adds every node's size to its parent's, and passes on the latest change.
     pub(crate) fn add_up(&mut self) {
         self.add_up_from(1);
     }
 
     fn add_up_from(&mut self, first: usize) {
         for i in (first..self.nodes.len()).rev() {
-            let (size, allocated, files, parent) = {
-                let node = &self.nodes[i];
-                (node.size, node.allocated, node.files, node.parent)
-            };
+            let Node { size, allocated, files, modified, parent, .. } = self.nodes[i];
             let parent = &mut self.nodes[parent as usize];
             parent.size += size;
             parent.allocated += allocated;
             parent.files += files;
+            parent.modified = parent.modified.max(modified);
         }
     }
 
@@ -415,6 +414,13 @@ impl Tree {
         add_files(&mut tree, ROOT, files);
         tree.add_up();
         tree
+    }
+
+    pub fn set_modified(&mut self, id: NodeId, seconds: u32) {
+        for id in self.ancestors(id).collect::<Vec<_>>() {
+            let node = &mut self.nodes[id as usize];
+            node.modified = node.modified.max(seconds);
+        }
     }
 }
 

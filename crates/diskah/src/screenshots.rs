@@ -8,14 +8,14 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use diskah_core::{Scan, Tree};
-use eframe::egui::{Theme, UiBuilder, pos2};
+use diskah_core::{Metric, ROOT, Scan, Tree};
+use eframe::egui::{Event, Key, Theme, UiBuilder, pos2};
 use egui_kittest::Harness;
 use egui_kittest::kittest::Queryable;
 
 use crate::results::Results;
 use crate::settings::Settings;
-use crate::sys::hidden;
+use crate::sys::{CTRL_HELD, hidden};
 use crate::theme;
 
 const GB: f64 = 1e9;
@@ -70,6 +70,10 @@ fn tree() -> Tree {
     ];
     let apps = apps.map(|(name, gb)| (name.to_owned(), (gb * GB) as u64)).to_vec();
     tree.add_hidden(&hidden::divide((36.0 * GB) as u64, apps, (1.6 * GB) as u64).unwrap());
+    for (i, id) in (0..).zip(tree.largest_files(ROOT, Metric::Logical, 10_000)) {
+        let days_ago = i * 7919 % 900;
+        tree.set_modified(id, 1_780_000_000 - days_ago * 86_400);
+    }
     tree
 }
 
@@ -127,4 +131,14 @@ fn file_types() {
     harness.run_steps(3);
     harness.get_by_label(".pak").click();
     save(&mut harness, "file-types.png");
+}
+
+#[test]
+#[ignore = "writes the README's pictures"]
+fn search() {
+    let mut harness = results(Theme::Light);
+    harness.key_press_modifiers(CTRL_HELD, Key::F);
+    harness.run_steps(2);
+    harness.event(Event::Text("track".to_owned()));
+    save(&mut harness, "search.png");
 }

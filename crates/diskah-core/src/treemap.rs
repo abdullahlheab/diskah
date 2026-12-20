@@ -60,6 +60,9 @@ pub enum Content {
     Rest {
         items: u32,
         weight: u64,
+        /// The weight of the largest of them. Everything else in the folder
+        /// weighs more than that or nothing at all.
+        largest: u64,
     },
 }
 
@@ -153,6 +156,7 @@ struct Space {
 struct Rest {
     items: u32,
     weight: u64,
+    largest: u64,
     kind: Kind,
     rect: Rect,
 }
@@ -251,10 +255,10 @@ impl Map<'_> {
                 self.fill(node, inside, depth + 1, tiles);
             }
         });
-        if let Some(Rest { items, weight, kind, rect }) = rest
+        if let Some(Rest { items, weight, largest, kind, rect }) = rest
             && rect.overlaps(&self.window)
         {
-            let content = Content::Rest { items, weight };
+            let content = Content::Rest { items, weight, largest };
             tiles.push(Tile { node: folder, content, kind, rect, depth, header: 0.0 });
         }
     }
@@ -294,7 +298,7 @@ impl Map<'_> {
         let per_byte = width * height / total as f64;
         let least = (self.options.min_area / rect.area() * total as f64).max(f64::MIN_POSITIVE);
         let mut items: Vec<(NodeId, f64)> = Vec::new();
-        let (mut rest_items, mut rest_weight) = (0, 0);
+        let (mut rest_items, mut rest_weight, mut rest_largest) = (0, 0, 0);
         let mut rest_kinds = [0; Kind::ALL.len()];
         for id in self.tree.children(folder) {
             let weight = self.tree.node(id).weight(self.metric);
@@ -303,6 +307,7 @@ impl Map<'_> {
             } else if weight > 0 {
                 rest_items += 1;
                 rest_weight += weight;
+                rest_largest = weight.max(rest_largest);
                 rest_kinds[self.kinds.of(id) as usize] += weight;
             }
         }
@@ -325,6 +330,7 @@ impl Map<'_> {
         (rest_items > 0 && rect.area() >= self.options.min_area).then(|| Rest {
             items: rest_items,
             weight: rest_weight,
+            largest: rest_largest,
             kind: Kind::largest(&rest_kinds),
             rect,
         })
@@ -483,7 +489,7 @@ mod tests {
         let tiles = tiles(&tree, Options { min_area: 100.0, ..FLAT });
         let [big, rest] = tiles[..] else { panic!("{} tiles", tiles.len()) };
         assert_eq!((big.content, big.kind), (Content::Item, Kind::Media));
-        assert_eq!(rest.content, Content::Rest { items: 5000, weight: 50_000 });
+        assert_eq!(rest.content, Content::Rest { items: 5000, weight: 50_000, largest: 10 });
         assert_eq!((rest.node, rest.kind), (ROOT, Kind::Archives));
         assert!((rest.rect.area() - WINDOW.area() / 2.0).abs() < 1e-3);
     }

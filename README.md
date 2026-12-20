@@ -20,7 +20,9 @@ colour says what kind of file it is.
 - **Nothing missing.** Space that ordinary programs cannot look into gets its own striped block, so
   the total for a drive matches what the system says is used.
 - **Three ways in.** Browse folder by folder, list the 500 largest files, or pick a file type and see
-  where all of it is.
+  where all of it is. Click a column to sort files by name, size or date.
+- **Search that shows you where.** Type part of a name, and everything found is listed and lights up
+  on the map while the rest fades.
 - **Down to the smallest file.** Files too small to draw are merged into one block. Zoom in and the
   block splits up into single files, each still in its place.
 - **Clean up in one go.** Press Ctrl once and every click adds a file or folder to the selection.
@@ -28,6 +30,8 @@ colour says what kind of file it is.
 - **Careful deleting.** To the Recycle Bin or Trash by default. The settings can turn deleting off,
   or add permanent deletion. The system itself, whole drives and your user folder are always
   refused.
+
+![A search for "track" lists what it found, and those files stand out on the map](docs/images/search.png)
 
 ![The same drive with all .pak files highlighted](docs/images/file-types.png)
 
@@ -94,6 +98,8 @@ On a Mac, use <kbd>Cmd</kbd> wherever it says <kbd>Ctrl</kbd> here.
 | Click | Select |
 | Double-click, <kbd>Enter</kbd> | Look inside a folder, or go to the folder a file is in |
 | Right-click | Open, show in Explorer or Finder, copy path, delete |
+| <kbd>Ctrl</kbd>+<kbd>F</kbd> | Search. <kbd>Esc</kbd> ends it |
+| Click the title of a column | Sort by it. Click again to turn the order around |
 | <kbd>Ctrl</kbd> | Press once to select several: from then on, every click adds |
 | <kbd>Ctrl</kbd>+click | Add to the selection, or take out what is already selected |
 | <kbd>Ctrl</kbd>+<kbd>Z</kbd> | Undo the last change to the selection |
@@ -104,6 +110,11 @@ On a Mac, use <kbd>Cmd</kbd> wherever it says <kbd>Ctrl</kbd> here.
 | <kbd>↑</kbd> <kbd>↓</kbd> | Move through the list |
 | <kbd>Del</kbd>, <kbd>Shift</kbd>+<kbd>Del</kbd> | Delete, after asking. The second is permanent, if allowed in the settings |
 | <kbd>F5</kbd>, on a Mac <kbd>Cmd</kbd>+<kbd>R</kbd> | Scan again |
+
+A search looks through the names of all files and folders in the folder you are in, and a button
+extends it to the whole scan. Capitals make no difference, and several words can be in any order.
+`*` stands for anything and `?` for one character, so `*.mp4` finds all MP4 videos. Where a match is
+too small to have its own rectangle, the block of small files it is in lights up instead.
 
 While several items are selected, the bar at the bottom shows how many there are and how much space
 they take, next to the button that moves them all to the bin. A plain click never takes

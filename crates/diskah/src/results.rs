@@ -4,28 +4,32 @@ use std::path::PathBuf;
 
 use diskah_core::treemap::{Content, View};
 use diskah_core::{
-    Flags, Kind, KindTotal, Kinds, Metric, NodeId, ROOT, Scan, Tree, format_count, format_size,
-    totals_by_extension,
+    Flags, Found, Kind, KindTotal, Kinds, Metric, NodeId, ROOT, Scan, Sort, SortBy, format_count,
+    format_date, format_size, totals_by_extension,
 };
 use eframe::egui::{
-    self, Align, Align2, CornerRadius, Key, Label, Layout, Modifiers, Panel, Rect, Response,
-    RichText, ScrollArea, Sense, Stroke, Ui, vec2,
+    self, Align, Key, Label, Layout, Modifiers, Panel, Response, RichText, ScrollArea, Sense, Ui,
+    vec2,
 };
-use egui_extras::{Column, TableBuilder};
+use egui_extras::Column;
 
 use crate::app::top_bar;
 use crate::delete::{self, Method, Owner};
 use crate::drives;
-use crate::home::usage_bar;
 use crate::picked::{Added, CtrlTap, Keys, Picked, Undone};
+use crate::search::{Search, Typed};
 use crate::settings::{Deleting, Settings};
 use crate::sys::{BIN, CTRL, FILE_MANAGER, MORE_ACCESS, RESCAN_KEY, hidden, shell};
+use crate::table::{
+    HEADER_HEIGHT, Mark, ROW_HEIGHT, Title, header, name_cell, number, share_cell, swatch, table,
+};
 use crate::task::Task;
 use crate::theme;
 use crate::treemap::{Highlight, Scene, Treemap};
 
 const LARGEST: usize = 500;
-const ROW_HEIGHT: f32 = 24.0;
+/// More than anyone would scroll through.
+const MOST_FOUND: usize = 10_000;
 
 /// Reasons to leave the results screen.
 pub enum Exit {
@@ -53,6 +57,9 @@ enum Action {
     /// What the question was about.
     Delete,
     Tell(String),
+    ClearSearch,
+    /// Search the whole scan and not only the current folder.
+    SearchAll,
     Leave(Exit),
 }
 
@@ -60,7 +67,16 @@ enum Action {
 enum Tab {
     Contents,
     LargestFiles,
+    /// What the search found. Only there while something is searched for.
+    Found,
     FileTypes,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TypesBy {
+    Name,
+    Files,
+    Size,
 }
 
 /// A question waiting for an answer before anything is deleted.
@@ -99,7 +115,14 @@ pub struct Results {
     /// Bring the row of this item into view.
     scroll_to: Option<NodeId>,
     highlight: Option<Highlight>,
+    search: Search,
+    /// The folder that was being searched and the item found there, after having
+    /// looked at that more closely.
+    came_from: Option<(NodeId, NodeId)>,
     tab: Tab,
+    /// How each list of items is sorted.
+    sorts: [Sort; 3],
+    sort_types: (TypesBy, bool),
     lists: Lists,
     treemap: Treemap,
     question: Option<Question>,
@@ -110,11 +133,25 @@ pub struct Results {
 /// Table contents, recomputed only when what they depend on changes.
 #[derive(Default)]
 struct Lists {
-    items: Option<(ListKey, Vec<NodeId>)>,
-    types: Option<(ListKey, Vec<KindTotal>)>,
+    items: Option<(ItemsKey, Vec<NodeId>)>,
+    /// What was seen last in each list, to start at the top if that changes.
+    seen: [Option<List>; 3],
+    /// How many items the search found, and their space. Not all may be listed.
+    found: (usize, u64),
+    types: Option<(TypesKey, Vec<KindTotal>)>,
 }
 
-type ListKey = (u32, NodeId, Metric, bool);
+type ItemsKey = (Tab, List, u32, Metric);
+type TypesKey = (NodeId, (TypesBy, bool), u32, Metric);
+
+/// What a list of items shows.
+#[derive(Clone, Copy, PartialEq)]
+struct List {
+    folder: NodeId,
+    sort: Sort,
+    /// Which search it is for, if for any.
+    search: Option<u32>,
+}
 
 impl Results {
     /// Takes a moment for big scans, so not for the UI thread.
@@ -130,7 +167,11 @@ impl Results {
             ctrl: CtrlTap::default(),
             scroll_to: None,
             highlight: None,
+            search: Search::default(),
+            came_from: None,
             tab: Tab::Contents,
+            sorts: [Sort::LARGEST_FIRST; 3],
+            sort_types: (TypesBy::Size, true),
             lists: Lists::default(),
             treemap: Treemap::default(),
             question: None,
@@ -219,10 +260,17 @@ impl Results {
             }
             Action::Enter(id) => {
                 let folder = if tree.node(id).is_dir() { id } else { tree.node(id).parent };
+                let matches = self.search.matches().filter(|_| self.tab == Tab::Found);
+                let was_found = matches.is_some_and(|matches| matches.is_match(id));
+                if was_found {
+                    self.came_from = Some((self.folder, id));
+                }
                 (self.selected, self.chosen) = (None, false);
+                if was_found || folder != id {
+                    self.tab = Tab::Contents;
+                }
                 if folder != id {
                     // A file: show it among its neighbours.
-                    self.tab = Tab::Contents;
                     self.show_item(id);
                 }
                 self.folder = folder;
@@ -251,6 +299,14 @@ impl Results {
                 self.running = Some(Running { items, method, task });
             }
             Action::Tell(text) => self.notice = Some((text, false)),
+            Action::ClearSearch => {
+                self.search.clear();
+                self.search_changed();
+            }
+            Action::SearchAll => {
+                self.folder = ROOT;
+                self.scroll_to = self.selected;
+            }
             Action::Leave(exit) => {
                 // Only scans of whole drives are still there on return.
                 let is_lost = match exit {
@@ -266,6 +322,27 @@ impl Results {
             }
         }
         None
+    }
+
+    fn search_changed(&mut self) {
+        self.came_from = None;
+        if self.search.is_on() {
+            // Nothing that may be out of sight stays selected.
+            (self.selected, self.chosen) = (None, false);
+            self.tab = Tab::Found;
+        } else if self.tab == Tab::Found {
+            self.tab = Tab::Contents;
+            self.scroll_to = self.selected;
+        }
+    }
+
+    /// Goes to what was found, and back to where that was left.
+    fn show_found(&mut self) {
+        self.tab = Tab::Found;
+        if let Some((folder, item)) = self.came_from.take() {
+            self.folder = folder;
+            self.show_item(item);
+        }
     }
 
     /// Points out where the user just came from or wanted to go.
@@ -384,6 +461,8 @@ impl Results {
             self.revision += 1;
             (self.selected, self.chosen) = (None, false);
             self.picked.keep_remaining(&self.scan.tree);
+            let exists = |id| self.scan.tree.exists(id);
+            self.came_from = self.came_from.filter(|&(folder, id)| exists(folder) && exists(id));
         }
     }
 
@@ -429,23 +508,49 @@ impl Results {
     }
 
     fn refresh_lists(&mut self, metric: Metric) {
-        let key = (self.revision, self.folder, metric, self.tab == Tab::LargestFiles);
         let tree = &self.scan.tree;
+        self.search.refresh(tree, self.revision);
         if self.tab == Tab::FileTypes {
+            let key = (self.folder, self.sort_types, self.revision, metric);
             if self.lists.types.as_ref().is_none_or(|(old, _)| *old != key) {
-                self.lists.types = Some((key, totals_by_extension(tree, self.folder, metric)));
-            }
-        } else if self.lists.items.as_ref().is_none_or(|(old, _)| *old != key) {
-            let items = if self.tab == Tab::LargestFiles {
-                tree.largest_files(self.folder, metric, LARGEST)
-            } else {
-                let mut items: Vec<NodeId> = tree.children(self.folder).collect();
-                items.sort_by_cached_key(|&id| {
-                    (Reverse(tree.node(id).weight(metric)), tree.name(id).to_ascii_lowercase())
+                let mut types = totals_by_extension(tree, self.folder, metric);
+                let (by, descending) = self.sort_types;
+                types.sort_by(|a, b| {
+                    let order = match by {
+                        TypesBy::Name => a.extension.cmp(&b.extension),
+                        TypesBy::Files => a.files.cmp(&b.files),
+                        TypesBy::Size => a.weight.cmp(&b.weight),
+                    };
+                    if descending { order.reverse() } else { order }
                 });
+                self.lists.types = Some((key, types));
+            }
+            return;
+        }
+        let list = self.list();
+        let key = (self.tab, list, self.revision, metric);
+        if self.lists.items.as_ref().is_some_and(|(old, _)| *old == key) {
+            return;
+        }
+        let items = match (self.tab, self.search.matches()) {
+            (Tab::LargestFiles, _) => tree.largest_files(self.folder, metric, LARGEST),
+            (Tab::Found, Some(matches)) => {
+                let Found { items, weight } = matches.below(tree, self.folder, metric);
+                self.lists.found = (items.len(), weight);
                 items
-            };
-            self.lists.items = Some((key, items));
+            }
+            _ => tree.children(self.folder).collect(),
+        };
+        let limit = if self.tab == Tab::Found { MOST_FOUND } else { items.len() };
+        self.lists.items = Some((key, list.sort.first(tree, metric, &items, limit)));
+    }
+
+    /// The list of items that is open, or a meaningless one if none is.
+    fn list(&self) -> List {
+        List {
+            folder: self.folder,
+            sort: self.sorts.get(self.tab as usize).copied().unwrap_or(Sort::LARGEST_FIRST),
+            search: (self.tab == Tab::Found).then(|| self.search.revision()),
         }
     }
 
@@ -456,10 +561,20 @@ impl Results {
     /// The row of an item, or of the folder it is somewhere in.
     fn row_of(&self, id: NodeId) -> Option<NodeId> {
         let tree = &self.scan.tree;
-        if self.tab == Tab::LargestFiles {
-            return Some(id);
+        match self.tab {
+            Tab::LargestFiles => Some(id),
+            Tab::Found => {
+                let matches = self.search.matches()?;
+                tree.ancestors(id).find(|&id| matches.is_match(id))
+            }
+            _ => tree.ancestors(id).find(|&id| id != ROOT && tree.node(id).parent == self.folder),
         }
-        tree.ancestors(id).find(|&id| id != ROOT && tree.node(id).parent == self.folder)
+    }
+
+    /// Where the selected item, or the folder it is in, is in the list.
+    fn selected_row(&self) -> Option<usize> {
+        let row = self.row_of(self.selected?)?;
+        self.items().iter().position(|&id| id == row)
     }
 
     fn keyboard(&mut self, ui: &Ui, settings: &Settings, keys: Keys, actions: &mut Vec<Action>) {
@@ -473,14 +588,25 @@ impl Results {
         if keys.tapped && !self.picked.is_on() {
             self.start_picking(settings);
         }
-        actions.extend((0..keys.undo).map(|_| Action::Undo));
 
         let pressed = |modifiers, key| ui.ctx().input_mut(|i| i.consume_key(modifiers, key));
-        if pressed(Modifiers::NONE, Key::Backspace) || pressed(Modifiers::ALT, Key::ArrowLeft) {
-            actions.push(Action::Up);
-        }
         if pressed(Modifiers::NONE, Key::F5) || pressed(Modifiers::COMMAND, Key::R) {
             actions.push(Action::Leave(Exit::Rescan));
+        }
+        if pressed(Modifiers::COMMAND, Key::F) {
+            self.search.start_typing(ui.ctx());
+        }
+        if self.search.is_typing(ui.ctx()) {
+            // All other keys are for the text.
+            if pressed(Modifiers::NONE, Key::Escape) {
+                self.search.stop_typing(ui.ctx());
+                actions.push(Action::ClearSearch);
+            }
+            return;
+        }
+        actions.extend((0..keys.undo).map(|_| Action::Undo));
+        if pressed(Modifiers::NONE, Key::Backspace) || pressed(Modifiers::ALT, Key::ArrowLeft) {
+            actions.push(Action::Up);
         }
         // The second ones are for keyboards without a Delete key, like on a Mac.
         let permanent = pressed(Modifiers::SHIFT, Key::Delete)
@@ -516,6 +642,9 @@ impl Results {
             }
             return;
         }
+        if self.search.is_on() && pressed(Modifiers::NONE, Key::Escape) {
+            actions.push(Action::ClearSearch);
+        }
         if let Some(id) = self.selected
             && pressed(Modifiers::NONE, Key::Enter)
         {
@@ -527,10 +656,8 @@ impl Results {
         let step = i32::from(pressed(Modifiers::NONE, Key::ArrowDown))
             - i32::from(pressed(Modifiers::NONE, Key::ArrowUp));
         if step != 0 && !self.items().is_empty() {
-            let selected = self.selected.and_then(|id| self.row_of(id));
-            let current = self.items().iter().position(|&id| Some(id) == selected);
             let last = self.items().len() - 1;
-            let next = match current {
+            let next = match self.selected_row() {
                 Some(row) if step > 0 => (row + 1).min(last),
                 Some(row) => row.saturating_sub(1),
                 None => 0,
@@ -753,19 +880,102 @@ impl Results {
         let frame = egui::Frame::new()
             .fill(theme::palette(ui).surface)
             .inner_margin(egui::Margin { left: 12, right: 8, top: 4, bottom: 0 });
-        Panel::left("table").frame(frame).default_size(430.0).min_size(300.0).show(ui, |ui| {
+        // Room for all columns, unless that leaves too little for the map.
+        let width = (ui.available_width() * 0.4).clamp(340.0, 480.0);
+        Panel::left("table").frame(frame).default_size(width).min_size(320.0).show(ui, |ui| {
+            self.search_box(ui, settings, actions);
+            ui.add_space(2.0);
             ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
                 ui.selectable_value(&mut self.tab, Tab::Contents, "Contents");
                 ui.selectable_value(&mut self.tab, Tab::LargestFiles, "Largest files");
                 ui.selectable_value(&mut self.tab, Tab::FileTypes, "File types");
+                if self.search.is_on()
+                    && ui.selectable_label(self.tab == Tab::Found, "Found").clicked()
+                {
+                    self.show_found();
+                }
             });
             ui.add_space(2.0);
             self.refresh_lists(settings.metric);
             if self.tab == Tab::FileTypes {
                 self.types_table(ui);
-            } else {
-                self.items_table(ui, settings, actions);
+                return;
             }
+            if self.tab == Tab::Found {
+                self.found_summary(ui, actions);
+            }
+            self.items_table(ui, settings, actions);
+        });
+    }
+
+    fn search_box(&mut self, ui: &mut Ui, settings: &Settings, actions: &mut Vec<Action>) {
+        let was_on = self.search.is_on();
+        let Typed { changed, done } = self.search.show(ui);
+        if changed {
+            if !was_on {
+                // It would hide some of what is found.
+                self.highlight = None;
+            }
+            self.search_changed();
+        }
+        if !done {
+            return;
+        }
+        if self.search.is_on() {
+            self.show_found();
+        }
+        self.refresh_lists(settings.metric);
+        let Some(&first) = self.items().first().filter(|_| self.tab != Tab::FileTypes) else {
+            return;
+        };
+        self.search.stop_typing(ui.ctx());
+        if !self.picked.is_on() && self.selected_row().is_none() {
+            actions.push(Action::Select(first));
+            self.scroll_to = Some(first);
+        }
+    }
+
+    /// How much was found, and how to find more.
+    fn found_summary(&self, ui: &mut Ui, actions: &mut Vec<Action>) {
+        let (tree, (count, weight)) = (&self.scan.tree, self.lists.found);
+        let root = tree.root_path();
+        let root = root.file_name().unwrap_or(root.as_os_str()).to_string_lossy();
+        let search_all = format!("Search all of {root}");
+        let folder = (self.folder != ROOT).then(|| format!(" in “{}”", self.name(self.folder)));
+        if count == 0 {
+            let text = format!(
+                "Nothing{} is called “{}”.",
+                folder.as_deref().unwrap_or_default(),
+                self.search.text()
+            );
+            ui.add_space(24.0);
+            ui.vertical_centered(|ui| {
+                ui.weak(text);
+                if self.search.matches().is_some_and(|matches| matches.any_in(ROOT)) {
+                    ui.add_space(4.0);
+                    if ui.button(search_all).clicked() {
+                        actions.push(Action::SearchAll);
+                    }
+                }
+            });
+            return;
+        }
+        let mut text = format!("{} found, {}", format_count(count as u64), format_size(weight));
+        if count > MOST_FOUND {
+            text += &format!(". The first {} are listed", format_count(MOST_FOUND as u64));
+        }
+        let size = vec2(ui.available_width(), ui.spacing().interact_size.y);
+        ui.allocate_ui_with_layout(size, Layout::right_to_left(Align::Center), |ui| {
+            if let Some(folder) = folder {
+                text += &folder;
+                if ui.button(search_all).clicked() {
+                    actions.push(Action::SearchAll);
+                }
+            }
+            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                ui.add(Label::new(text).truncate());
+            });
         });
     }
 
@@ -773,10 +983,13 @@ impl Results {
         let tree = &self.scan.tree;
         let items = self.lists.items.as_ref().map_or(&[][..], |(_, items)| items);
         if items.is_empty() {
-            ui.add_space(24.0);
-            ui.vertical_centered(|ui| ui.weak("Nothing here."));
+            if self.tab != Tab::Found {
+                ui.add_space(24.0);
+                ui.vertical_centered(|ui| ui.weak("Nothing here."));
+            }
             return;
         }
+        let (tab, list) = (self.tab, self.list());
         let total = tree.node(self.folder).weight(settings.metric);
         let selected = self.selected.and_then(|id| self.row_of(id));
         let scroll_to = self.scroll_to.take().and_then(|id| self.row_of(id));
@@ -784,18 +997,45 @@ impl Results {
         let picked = self.picked.items();
         let partly: HashSet<NodeId> =
             picked.iter().flat_map(|&id| tree.ancestors(id).skip(1)).collect();
+        let searched = (tab == Tab::Found).then(|| tree.path(self.folder));
+        let show_share = tab != Tab::Found && ui.available_width() >= 390.0;
 
-        let mut table = table(ui, self.tab as usize)
-            .column(Column::remainder().at_least(120.0).clip(true))
-            .column(Column::exact(72.0))
-            .column(Column::exact(84.0));
+        let mut titles = vec![
+            Title { text: "Name", by: SortBy::Name, hint: "Sort by name", align: Align::Min },
+            Title { text: "Size", by: SortBy::Size, hint: "Sort by size", align: Align::Max },
+            Title {
+                text: "Changed",
+                by: SortBy::Date,
+                hint: "Sort by last change. For a folder, that is the latest change of anything in \
+                       it.",
+                align: Align::Max,
+            },
+        ];
+        let mut table = table(ui, tab as usize)
+            .column(Column::remainder().at_least(100.0).clip(true))
+            .column(Column::exact(72.0));
+        if show_share {
+            let hint = "Sort by size";
+            titles.insert(2, Title { text: "Share", by: SortBy::Size, hint, align: Align::Min });
+            table = table.column(Column::exact(84.0));
+        }
+        table = table.column(Column::exact(74.0));
+        if self.lists.seen[tab as usize].replace(list) != Some(list) {
+            table = table.vertical_scroll_offset(0.0);
+        }
         if let Some(row) = scroll_to {
             table = table.scroll_to_row(row, None);
         }
-        table.header(22.0, header(["Name", "Size", "Share"])).body(|body| {
+        let Sort { by, descending } = list.sort;
+        let mut sort_by = None;
+        let table = table.header(HEADER_HEIGHT, |row| {
+            sort_by = header(row, &titles, (by, descending));
+        });
+        table.body(|body| {
             body.rows(ROW_HEIGHT, items.len(), |mut row| {
                 let id = items[row.index()];
-                let weight = tree.node(id).weight(settings.metric);
+                let node = tree.node(id);
+                let weight = node.weight(settings.metric);
                 let mark = if self.picked.contains(id) {
                     Some(Mark::Picked)
                 } else if partly.contains(&id) {
@@ -804,32 +1044,61 @@ impl Results {
                     self.picked.around(tree, id).map(|_| Mark::Included)
                 };
                 row.set_selected(selected == Some(id) || mark == Some(Mark::Picked));
-                row.col(|ui| name_cell(ui, tree, id, mark));
+                row.col(|ui| {
+                    name_cell(ui, tree, id, mark);
+                    if let Some(searched) = &searched
+                        && let Some(folder) = tree.path(id).parent()
+                        && let Ok(folder) = folder.strip_prefix(searched)
+                        && ui.available_width() > 40.0
+                    {
+                        let folder = RichText::new(folder.display().to_string()).small().weak();
+                        ui.add(Label::new(folder).truncate());
+                    }
+                });
                 row.col(|ui| number(ui, format_size(weight)));
-                row.col(|ui| share_cell(ui, weight, total));
+                if show_share {
+                    row.col(|ui| share_cell(ui, weight, total));
+                }
+                row.col(|ui| {
+                    if node.modified > 0 {
+                        number(ui, RichText::new(format_date(node.modified)).small().weak());
+                    }
+                });
 
                 let response = row.response();
                 self.click(&response, id, actions);
                 response.context_menu(|ui| self.menu(ui, settings, id, true, actions));
-                if tree.node(id).is_hidden() {
+                if node.is_hidden() {
                     response.on_hover_text(hidden::explain(tree, id));
-                } else if self.tab == Tab::LargestFiles {
+                } else if tab != Tab::Contents {
                     response.on_hover_text(tree.path(id).display().to_string());
                 }
             });
         });
+        if let Some(wanted) = sort_by {
+            let (by, descending) = next_sort((by, descending), wanted, wanted != SortBy::Name);
+            self.sorts[tab as usize] = Sort { by, descending };
+        }
     }
 
     fn types_table(&mut self, ui: &mut Ui) {
         let types = self.lists.types.as_ref().map_or(&[][..], |(_, types)| types);
         let total = types.iter().map(|t| t.weight).sum();
         let highlight = &mut self.highlight;
+        let title = |text, by, hint, align| Title { text, by, hint, align };
+        let titles = [
+            title("Type", TypesBy::Name, "Sort by type", Align::Min),
+            title("Files", TypesBy::Files, "Sort by number of files", Align::Max),
+            title("Size", TypesBy::Size, "Sort by size", Align::Max),
+            title("Share", TypesBy::Size, "Sort by size", Align::Min),
+        ];
+        let mut sort_by = None;
         table(ui, self.tab as usize)
-            .column(Column::remainder().at_least(90.0).clip(true))
-            .column(Column::exact(72.0))
+            .column(Column::remainder().at_least(80.0).clip(true))
+            .column(Column::exact(64.0))
             .column(Column::exact(72.0))
             .column(Column::exact(84.0))
-            .header(22.0, header(["Type", "Files", "Size", "Share"]))
+            .header(HEADER_HEIGHT, |row| sort_by = header(row, &titles, self.sort_types))
             .body(|body| {
                 body.rows(ROW_HEIGHT, types.len(), |mut row| {
                     let entry = &types[row.index()];
@@ -851,6 +1120,9 @@ impl Results {
                     }
                 });
             });
+        if let Some(wanted) = sort_by {
+            self.sort_types = next_sort(self.sort_types, wanted, wanted != TypesBy::Name);
+        }
     }
 
     fn treemap_panel(&mut self, ui: &mut Ui, settings: &Settings, actions: &mut Vec<Action>) {
@@ -884,6 +1156,7 @@ impl Results {
                 inside_picked: self.picked.contains(self.folder)
                     || self.picked.around(&self.scan.tree, self.folder).is_some(),
                 highlight: self.highlight.as_ref(),
+                search: self.search.matches().map(|matches| (matches, self.search.revision())),
             };
             let (response, target) = self.treemap.show(ui, &scene);
             let Some(tile) = target else { return };
@@ -1158,6 +1431,12 @@ fn methods(settings: &Settings) -> &'static [Method] {
     }
 }
 
+/// Clicking a column twice turns the order around.
+fn next_sort<T: PartialEq>(sorted: (T, bool), wanted: T, high_first: bool) -> (T, bool) {
+    let descending = if sorted.0 == wanted { !sorted.1 } else { high_first };
+    (wanted, descending)
+}
+
 fn count_items(count: usize) -> String {
     match count {
         1 => "1 item".to_owned(),
@@ -1178,128 +1457,19 @@ fn delete_label(method: Method, count: usize) -> String {
     }
 }
 
-fn table(ui: &mut Ui, salt: usize) -> TableBuilder<'_> {
-    TableBuilder::new(ui)
-        .id_salt(salt)
-        .striped(false)
-        .sense(Sense::click())
-        .auto_shrink(false)
-        .cell_layout(Layout::left_to_right(Align::Center))
-}
-
-/// Column titles: the first on the left, numbers on the right.
-fn header<const N: usize>(titles: [&'static str; N]) -> impl FnOnce(egui_extras::TableRow<'_, '_>) {
-    move |mut row| {
-        for (i, title) in titles.into_iter().enumerate() {
-            row.col(|ui| {
-                let title = RichText::new(title).small().weak();
-                if i == 0 || i == N - 1 {
-                    ui.label(title);
-                } else {
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| ui.label(title));
-                }
-            });
-        }
-    }
-}
-
-fn number(ui: &mut Ui, text: String) {
-    ui.with_layout(Layout::right_to_left(Align::Center), |ui| ui.label(text));
-}
-
-/// Percentage and bar.
-fn share_cell(ui: &mut Ui, weight: u64, total: u64) {
-    let share = if total == 0 { 0.0 } else { weight as f32 / total as f32 };
-    let (rect, _) = ui.allocate_exact_size(vec2(32.0, ROW_HEIGHT), Sense::hover());
-    let text = if share > 0.0 && share < 0.01 {
-        "<1%".to_owned()
-    } else {
-        format!("{:.0}%", share * 100.0)
-    };
-    let font = egui::TextStyle::Small.resolve(ui.style());
-    let color = theme::palette(ui).ink_soft;
-    ui.painter().text(rect.right_center(), Align2::RIGHT_CENTER, text, font, color);
-    usage_bar(ui, share, 5.0);
-}
-
-/// How an item relates to the ones picked.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Mark {
-    Picked,
-    /// It is in a picked folder.
-    Included,
-    /// Something in this folder is picked.
-    Partly,
-}
-
-/// Icon and name, or a mark in place of the icon.
-fn name_cell(ui: &mut Ui, tree: &Tree, id: NodeId, mark: Option<Mark>) {
-    let node = tree.node(id);
-    let name = tree.name(id);
-    if let Some(mark) = mark {
-        let (rect, _) = ui.allocate_exact_size(vec2(14.0, 14.0), Sense::hover());
-        let (palette, center) = (theme::palette(ui), rect.center());
-        match mark {
-            Mark::Picked => theme::tick(ui.painter(), center, 7.5, palette.accent),
-            Mark::Included => {
-                let faded = palette.surface.lerp_to_gamma(palette.accent, 0.45);
-                theme::tick(ui.painter(), center, 7.5, faded);
-            }
-            Mark::Partly => {
-                ui.painter().circle_stroke(center, 6.5, Stroke::new(1.5, palette.accent));
-                ui.painter().circle_filled(center, 3.0, palette.accent);
-            }
-        }
-    } else if node.is_hidden() {
-        let (rect, _) = ui.allocate_exact_size(vec2(14.0, 14.0), Sense::hover());
-        let mark = Rect::from_center_size(rect.center(), vec2(12.0, 12.0));
-        theme::fill_hidden(ui.painter(), theme::palette(ui), mark, 2.0, false);
-    } else if node.is_dir() {
-        folder_icon(ui);
-    } else {
-        swatch(ui, Kind::of(name));
-    }
-    let remark = [
-        (Flags::LINK, "link"),
-        (Flags::UNREADABLE, "no access"),
-        (Flags::ONLINE_ONLY, "online-only"),
-        (Flags::EXTRA_LINK, "counted elsewhere"),
-    ]
-    .into_iter()
-    .find(|&(flag, _)| node.flags.contains(flag));
-    if let Some((_, remark)) = remark {
-        ui.label(RichText::new(remark).small().weak());
-    }
-    ui.add(Label::new(name.to_string_lossy()).truncate());
-}
-
-fn swatch(ui: &mut Ui, kind: Kind) {
-    let (rect, _) = ui.allocate_exact_size(vec2(14.0, 14.0), Sense::hover());
-    let mark = Rect::from_center_size(rect.center(), vec2(10.0, 10.0));
-    ui.painter().rect_filled(mark, CornerRadius::same(2), theme::palette(ui).kind(kind));
-}
-
-fn folder_icon(ui: &mut Ui) {
-    let (rect, _) = ui.allocate_exact_size(vec2(14.0, 14.0), Sense::hover());
-    let color = theme::palette(ui).ink_soft;
-    let body = Rect::from_min_max(rect.min + vec2(0.5, 3.5), rect.max - vec2(0.5, 1.5));
-    let tab = Rect::from_min_size(rect.min + vec2(0.5, 1.5), vec2(6.0, 4.0));
-    ui.painter().rect_filled(tab, CornerRadius::same(1), color);
-    ui.painter().rect_filled(body, CornerRadius::same(2), color);
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::time::Duration;
 
     use diskah_core::treemap::Content;
-    use diskah_core::{Hidden, HiddenSpace};
-    use eframe::egui::{PointerButton, pos2};
+    use diskah_core::{Hidden, HiddenSpace, Tree};
+    use eframe::egui::{PointerButton, Rect, pos2};
     use egui_kittest::Harness;
     use egui_kittest::kittest::Queryable;
 
     use crate::sys::CTRL_HELD;
+    use crate::treemap::Look;
 
     struct State {
         results: Results,
@@ -2056,5 +2226,278 @@ mod tests {
         assert!(!is_picking(&harness), "all done");
         undo(&mut harness);
         assert!(picked(&harness).is_empty(), "there is nothing to bring back");
+    }
+
+    /// Types into the search box, in place of what is there.
+    fn search(harness: &mut Harness<'_, State>, text: &str) {
+        harness.key_press_modifiers(CTRL_HELD, Key::F);
+        harness.run_steps(2);
+        harness.event(egui::Event::Text(text.to_owned()));
+        harness.run_steps(3);
+    }
+
+    fn press(harness: &mut Harness<'_, State>, key: Key) {
+        harness.key_press(key);
+        harness.run_steps(3);
+    }
+
+    fn look(harness: &Harness<'_, State>, name: &str) -> Look {
+        let results = &harness.state().results;
+        let mut tiles = results.treemap.tiles().iter().zip(results.treemap.looks());
+        *tiles.find(|(tile, _)| results.name(tile.node) == name).unwrap().1
+    }
+
+    #[test]
+    fn searching_lists_what_is_found_and_lights_it_up_on_the_map() {
+        let mut harness = harness(sample(), Deleting::Off);
+        search(&mut harness, "MP4");
+        assert_eq!(names(&harness), ["a.mp4", "b.mp4"]);
+        harness.get_by_label("2 found, 900 B");
+        for (name, wanted) in [
+            ("movies", Look::Normal),
+            ("a.mp4", Look::Found),
+            ("b.mp4", Look::Found),
+            ("backup.zip", Look::Faded),
+            ("notes", Look::Faded),
+        ] {
+            assert_eq!(look(&harness, name), wanted, "{name}");
+        }
+
+        // A folder is found by its own name, and everything in it belongs to it.
+        search(&mut harness, "movies");
+        assert_eq!(names(&harness), ["movies"]);
+        assert_eq!(look(&harness, "movies"), Look::Found);
+        assert_eq!(look(&harness, "b.mp4"), Look::Found);
+        assert_eq!(look(&harness, "backup.zip"), Look::Faded);
+
+        search(&mut harness, "nowhere");
+        assert!(names(&harness).is_empty());
+        harness.get_by_label("Nothing is called “nowhere”.");
+        assert_eq!(look(&harness, "movies"), Look::Faded);
+
+        press(&mut harness, Key::Escape);
+        assert_eq!(names(&harness), ["movies", "backup.zip", "notes"]);
+        assert!(harness.query_by_label("Found").is_none());
+        assert!(harness.state().results.treemap.looks().iter().all(|&look| look == Look::Normal));
+    }
+
+    #[test]
+    fn what_is_too_small_for_the_map_lights_up_where_it_is() {
+        let mut harness = harness(sample_with_small_files(), Deleting::Off);
+        let small = |harness: &Harness<'_, State>| {
+            let map = &harness.state().results.treemap;
+            let is_small = |tile: &diskah_core::treemap::Tile| tile.content != Content::Item;
+            map.looks()[map.tiles().iter().position(is_small).unwrap()]
+        };
+        search(&mut harness, "39999");
+        assert_eq!(names(&harness), ["39999.zip"]);
+        assert_eq!(small(&harness), Look::Found);
+        assert_eq!(look(&harness, "big.mp4"), Look::Faded);
+        search(&mut harness, "big");
+        assert_eq!(small(&harness), Look::Faded);
+        assert_eq!(look(&harness, "big.mp4"), Look::Found);
+
+        // Only so many can be listed, but all are counted.
+        search(&mut harness, "*.zip");
+        assert_eq!(names(&harness).len(), MOST_FOUND);
+        assert_eq!(harness.state().results.lists.found, (40_000, 4_000_000));
+    }
+
+    #[test]
+    fn a_search_is_about_the_open_folder_until_asked_for_everything() {
+        let mut harness = harness(sample(), Deleting::Off);
+        double_click(&mut harness, "movies");
+        search(&mut harness, "a");
+        assert_eq!(names(&harness), ["a.mp4"]);
+        harness.get_by_label("1 found, 600 B in “movies”");
+        search(&mut harness, "backup");
+        assert!(names(&harness).is_empty());
+        harness.get_by_label("Nothing in “movies” is called “backup”.");
+        click(&mut harness, "Search all of stuff");
+        assert_eq!(names(&harness), ["backup.zip"]);
+        assert_eq!(look(&harness, "backup.zip"), Look::Found);
+        assert!(harness.query_by_label("Search all of stuff").is_none());
+    }
+
+    #[test]
+    fn what_was_found_can_be_looked_into_and_returned_to() {
+        let mut harness = harness(sample(), Deleting::Off);
+        search(&mut harness, "m");
+        assert_eq!(names(&harness), ["movies", "a.mp4", "b.mp4"]);
+        // On to the list with the first key, and through it with the next.
+        press(&mut harness, Key::ArrowDown);
+        let selected = |harness: &Harness<'_, State>| {
+            let results = &harness.state().results;
+            results.selected.map(|id| results.name(id))
+        };
+        assert_eq!(selected(&harness).as_deref(), Some("movies"));
+        press(&mut harness, Key::ArrowDown);
+        assert_eq!(selected(&harness).as_deref(), Some("a.mp4"));
+        press(&mut harness, Key::ArrowUp);
+
+        press(&mut harness, Key::Enter);
+        assert_eq!(names(&harness), ["a.mp4", "b.mp4"]);
+        assert!(harness.state().results.tab == Tab::Contents);
+        assert_eq!(look(&harness, "a.mp4"), Look::Found, "the search stays on");
+
+        click(&mut harness, "Found");
+        assert_eq!(names(&harness), ["movies", "a.mp4", "b.mp4"]);
+        assert_eq!(selected(&harness).as_deref(), Some("movies"));
+        press(&mut harness, Key::Escape);
+        assert!(!harness.state().results.search.is_on());
+    }
+
+    #[test]
+    fn keys_in_the_search_box_are_only_for_its_text() {
+        let mut harness = harness(sample(), Deleting::RecycleBinAndPermanent);
+        double_click(&mut harness, "movies");
+        click(&mut harness, "a.mp4");
+        search(&mut harness, "b");
+        tap_ctrl(&mut harness);
+        click(&mut harness, "b.mp4");
+        harness.key_press_modifiers(CTRL_HELD, Key::F);
+        harness.run_steps(2);
+        press(&mut harness, Key::End);
+        for key in [Key::Plus, Key::Minus, Key::Num0, Key::Delete, Key::Backspace, Key::Backspace] {
+            press(&mut harness, key);
+        }
+        harness.key_press_modifiers(Modifiers::SHIFT, Key::Delete);
+        undo(&mut harness);
+        let results = &harness.state().results;
+        assert!(results.question.is_none());
+        assert_eq!(results.name(results.folder), "movies");
+        assert!(!results.treemap.zoomed_in());
+        assert_eq!(picked(&harness), ["b.mp4"]);
+    }
+
+    #[test]
+    fn found_items_are_picked_right_from_the_search_box() {
+        let mut harness = harness(sample(), Deleting::RecycleBin);
+        search(&mut harness, "mp4");
+        ctrl_click(&mut harness, "a.mp4");
+        assert_eq!(picked(&harness), ["a.mp4"]);
+        let on_map = tile(&harness, "b.mp4").1.center();
+        ctrl_click_at(&mut harness, on_map);
+        assert_eq!(picked(&harness), ["a.mp4", "b.mp4"]);
+        // Searching for something else keeps them.
+        search(&mut harness, "zip");
+        click(&mut harness, "backup.zip");
+        assert_eq!(picked(&harness), ["a.mp4", "b.mp4", "backup.zip"]);
+        press(&mut harness, Key::Escape);
+        assert_eq!(picked(&harness).len(), 3);
+    }
+
+    #[test]
+    fn the_search_box_is_emptied_with_its_button_and_kept_at_hand() {
+        let mut harness = harness(sample(), Deleting::Off);
+        click(&mut harness, "notes");
+        assert!(harness.query_by_label("Clear search").is_none());
+        search(&mut harness, "mp4");
+        assert_eq!(harness.state().results.selected, None, "it may be out of sight");
+        press(&mut harness, Key::Enter);
+        click(&mut harness, "Clear search");
+        assert!(!harness.state().results.search.is_on());
+        harness.event(egui::Event::Text("zip".to_owned()));
+        harness.run_steps(3);
+        assert_eq!(names(&harness), ["backup.zip"]);
+    }
+
+    #[test]
+    fn deleted_items_are_no_longer_found() {
+        let mut harness = harness(sample(), Deleting::RecycleBin);
+        search(&mut harness, "mp4");
+        let (a, _) = tile(&harness, "a.mp4");
+        harness.state_mut().results.running = Some(Running {
+            items: vec![a],
+            method: Method::RecycleBin,
+            task: Task::spawn(&harness.ctx.clone(), || vec![Ok(())]),
+        });
+        for _ in 0..300 {
+            if harness.state().results.running.is_none() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+            harness.step();
+        }
+        harness.run_steps(2);
+        assert_eq!(names(&harness), ["b.mp4"]);
+        harness.get_by_label("1 found, 300 B");
+    }
+
+    #[test]
+    fn searching_moves_nothing_and_fits_into_a_small_window() {
+        for size in [vec2(1100.0, 700.0), vec2(720.0, 460.0)] {
+            let mut harness = harness(sample(), Deleting::Off);
+            harness.set_size(size);
+            harness.run_steps(3);
+            let places = |harness: &Harness<'_, State>| {
+                let map = tile(harness, "backup.zip").1;
+                (harness.get_by_label("File types").rect(), map)
+            };
+            let before = places(&harness);
+            search(&mut harness, "mp4");
+            assert_eq!(places(&harness), before);
+            let map = harness.state().results.treemap.tiles().iter().map(|tile| tile.rect.x);
+            let edge = map.fold(f64::MAX, f64::min) as f32;
+            for label in ["Clear search", "Found", "Changed"] {
+                let rect = harness.get_by_label(label).rect();
+                assert!(rect.right() < edge, "{label}: {rect:?} {edge}");
+            }
+        }
+    }
+
+    #[test]
+    fn every_column_sorts_both_ways() {
+        let mut tree = sample();
+        for (path, day) in [("a.mp4", 3), ("b.mp4", 1), ("backup.zip", 2), ("notes", 4)] {
+            let files = tree.largest_files(ROOT, Metric::Logical, 10_000);
+            let id = files.into_iter().find(|&id| *tree.name(id) == *path).unwrap();
+            tree.set_modified(id, day * 86_400);
+        }
+        let mut harness = harness(tree, Deleting::Off);
+        for (title, first, second) in [
+            ("Name", ["backup.zip", "movies", "notes"], ["notes", "movies", "backup.zip"]),
+            ("Changed", ["notes", "movies", "backup.zip"], ["backup.zip", "movies", "notes"]),
+            ("Size", ["movies", "backup.zip", "notes"], ["notes", "backup.zip", "movies"]),
+        ] {
+            click(&mut harness, title);
+            assert_eq!(names(&harness), first, "{title}");
+            click(&mut harness, title);
+            assert_eq!(names(&harness), second, "{title} again");
+        }
+
+        // Each list has its own order.
+        click(&mut harness, "Largest files");
+        assert_eq!(names(&harness), ["a.mp4", "backup.zip", "b.mp4", "notes"]);
+        click(&mut harness, "Changed");
+        assert_eq!(names(&harness), ["notes", "a.mp4", "backup.zip", "b.mp4"]);
+        search(&mut harness, "b");
+        assert_eq!(names(&harness), ["backup.zip", "b.mp4"]);
+        click(&mut harness, "Changed");
+        click(&mut harness, "Changed");
+        assert_eq!(names(&harness), ["b.mp4", "backup.zip"]);
+        search(&mut harness, "m");
+        assert_eq!(names(&harness), ["b.mp4", "a.mp4", "movies"], "it stays for the next search");
+        click(&mut harness, "Contents");
+        assert_eq!(names(&harness), ["notes", "backup.zip", "movies"]);
+    }
+
+    #[test]
+    fn file_types_sort_both_ways() {
+        let mut harness = harness(sample(), Deleting::Off);
+        click(&mut harness, "File types");
+        let types = |harness: &Harness<'_, State>| {
+            let types = harness.state().results.lists.types.as_ref().unwrap();
+            types.1.iter().map(|entry| entry.extension.clone()).collect::<Vec<_>>()
+        };
+        assert_eq!(types(&harness), ["mp4", "zip", ""]);
+        click(&mut harness, "Size");
+        assert_eq!(types(&harness), ["", "zip", "mp4"]);
+        click(&mut harness, "Type");
+        assert_eq!(types(&harness), ["", "mp4", "zip"]);
+        click(&mut harness, "Files");
+        assert_eq!(types(&harness)[0], "mp4");
+        click(&mut harness, "Files");
+        assert_eq!(types(&harness)[2], "mp4");
     }
 }

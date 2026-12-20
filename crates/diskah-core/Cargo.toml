@@ -15,6 +15,7 @@ test-support = []
 [dependencies]
 rayon = "1.12"
 serde = { version = "1", features = ["derive"], optional = true }
+unicode-normalization = "0.1"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = [

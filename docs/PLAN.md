@@ -1,12 +1,13 @@
 # Plan
 
-## Now: 0.2
+## Now
 
 - [x] Parallel scanner that needs no administrator rights
 - [x] Real space on the drive: compression, hard links, links, online-only files, long paths
 - [x] Treemap with nested folders, merged small files and highlighting by kind or type
 - [x] Zooming into the treemap, down to single small files
-- [x] Contents, largest files and file types
+- [x] Contents, largest files and file types, sorted by any column
+- [x] Search by name, with everything found highlighted in the treemap
 - [x] Hidden space as its own block, so totals match what the system says is used
 - [x] All drives scanned at the same time on start
 - [x] Recycle Bin or Trash and optional permanent deletion
@@ -15,7 +16,7 @@
 - [x] Light and dark
 - [x] Downloads for each system, releases on GitHub and updates from within the app
 
-## Next: 0.3, instant scans
+## Next: instant scans
 
 NTFS keeps a list of every file on the drive, the master file table. Reading that list directly
 instead of walking through folders is how WizTree scans a drive in seconds.
@@ -29,7 +30,6 @@ instead of walking through folders is how WizTree scans a drive in seconds.
 
 - [ ] Rescan only what changed
 - [ ] Compare two scans: what grew since last month?
-- [ ] Search by name
 - [ ] Find duplicate files
 - [ ] Terminal version on top of `diskah-core`
 - [ ] Linux on ARM

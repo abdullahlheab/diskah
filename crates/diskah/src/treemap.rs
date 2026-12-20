@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use diskah_core::treemap::{Content, Map, Options, Rect as Area, Tile, View};
 use diskah_core::{
-    Kind, Kinds, Metric, NodeId, Tree, extension, format_count, format_date, format_size,
+    Kind, Kinds, Matches, Metric, NodeId, Tree, extension, format_count, format_date, format_size,
 };
 use eframe::egui::text::{LayoutJob, TextWrapping};
 use eframe::egui::{
@@ -49,6 +49,52 @@ pub struct Scene<'a> {
     /// Everything shown is part of a picked folder.
     pub inside_picked: bool,
     pub highlight: Option<&'a Highlight>,
+    /// What the search found, and a number that changes with it.
+    pub search: Option<(&'a Matches, u32)>,
+}
+
+/// How much a tile stands out.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Look {
+    Normal,
+    /// Not what is highlighted or searched for.
+    Faded,
+    /// What is searched for.
+    Found,
+}
+
+impl Scene<'_> {
+    fn look(&self, tile: &Tile) -> Look {
+        let (tree, id) = (self.tree, tile.node);
+        if tile.content == Content::Item && tree.node(id).is_dir() {
+            return match self.search {
+                Some((matches, _)) if matches.is_match(id) => Look::Found,
+                Some((matches, _)) if !matches.includes(id) && !matches.any_in(id) => Look::Faded,
+                _ => Look::Normal,
+            };
+        }
+        let highlighted = self.highlight.is_none_or(|wanted| wanted.matches(tree, tile));
+        match self.search {
+            Some((matches, _)) if highlighted && self.is_found(matches, tile) => Look::Found,
+            None if highlighted => Look::Normal,
+            _ => Look::Faded,
+        }
+    }
+
+    /// Whether this file, or any of these small items, is or has a match.
+    fn is_found(&self, matches: &Matches, tile: &Tile) -> bool {
+        let id = tile.node;
+        match tile.content {
+            Content::Item => matches.includes(id),
+            Content::Rest { largest, .. } => {
+                let is_small = |id| (1..=largest).contains(&self.tree.node(id).weight(self.metric));
+                let mut items = self.tree.children(id).filter(|&id| is_small(id));
+                matches.includes(id)
+                    || matches.any_in(id)
+                        && items.any(|id| matches.is_match(id) || matches.any_in(id))
+            }
+        }
+    }
 }
 
 /// The treemap widget. Remembers its layout, which is slow to compute for
@@ -57,6 +103,9 @@ pub struct Scene<'a> {
 pub struct Treemap {
     key: Option<Key>,
     tiles: Vec<Tile>,
+    /// One for each tile, and the highlight and search they are for.
+    looks: Vec<Look>,
+    wanted: (Option<Highlight>, Option<u32>),
     /// The tile a click or context menu refers to.
     target: Option<Tile>,
     view: View,
@@ -86,28 +135,27 @@ impl Treemap {
         self.arrange(ui, &response, scene);
 
         painter.rect_filled(window, 0.0, palette.folder[1]);
-        let stuck: Vec<(&Tile, Rect)> = self
-            .tiles
-            .iter()
-            .filter_map(|tile| Some((tile, self.stuck_title(tile, window)?)))
+        let tiles = || self.tiles.iter().zip(self.looks.iter().copied());
+        let stuck: Vec<(&Tile, Look, Rect)> = tiles()
+            .filter_map(|(tile, look)| Some((tile, look, self.stuck_title(tile, window)?)))
             .collect();
-        for tile in &self.tiles {
+        for (tile, look) in tiles() {
             // Labels keep clear of the titles drawn on top of them.
             let rect = to_screen(tile.rect, window);
             let covered = stuck
                 .iter()
-                .map(|(_, strip)| strip.intersect(rect))
+                .map(|(.., strip)| strip.intersect(rect))
                 .filter(|covered| covered.is_positive())
                 .map(|covered| covered.bottom());
             let top = covered.fold(window.top(), f32::max);
-            draw(&painter, palette, scene, window.with_min_y(top), rect, tile);
+            draw(&painter, palette, scene, window.with_min_y(top), rect, tile, look);
         }
-        for (i, (tile, strip)) in stuck.iter().enumerate() {
-            painter.rect_filled(*strip, 0.0, palette.folder[usize::from(tile.depth % 2)]);
-            let inner = stuck[i + 1..].iter().map(|(_, inner)| *inner);
+        for (i, (tile, look, strip)) in stuck.iter().enumerate() {
+            painter.rect_filled(*strip, 0.0, folder_fill(palette, tile, *look));
+            let inner = stuck[i + 1..].iter().map(|(.., inner)| *inner);
             let room = uncovered(*strip, inner).shrink2(vec2(5.0, 0.0));
             if room.width() >= 24.0 {
-                draw_title(&painter, palette, scene, tile.node, room);
+                draw_title(&painter, palette, scene, tile.node, *look, room);
             }
         }
 
@@ -134,21 +182,15 @@ impl Treemap {
         if !response.context_menu_opened() {
             self.target = hovered;
         }
-        if let Some(selected) = scene.selected {
-            for tile in self
-                .tiles
-                .iter()
-                .filter(|tile| tile.node == selected && tile.content == Content::Item)
-            {
-                let rect = to_screen(tile.rect, window);
-                // Two tones, so it shows on any fill.
-                painter.rect_stroke(
-                    rect,
-                    2.0,
-                    Stroke::new(4.0, palette.surface),
-                    StrokeKind::Inside,
-                );
-                painter.rect_stroke(rect, 2.0, Stroke::new(2.5, palette.ink), StrokeKind::Inside);
+        if let Some(selected) = scene.selected
+            && let Some((tile, is_exact)) = self.tile_of(scene, selected)
+        {
+            let rect = to_screen(tile.rect, window);
+            let width = if is_exact { 2.5 } else { 1.5 };
+            // Two tones, so it shows on any fill.
+            for (width, color) in [(width + 1.5, palette.surface), (width, palette.ink)] {
+                let stroke = Stroke::new(width, color);
+                painter.rect_stroke(rect, 2.0, stroke, StrokeKind::Inside);
             }
         }
         if let Some(tile) = hovered {
@@ -197,6 +239,22 @@ impl Treemap {
         }
     }
 
+    /// The tile of an item and true or, if it is too small to have one, the
+    /// smallest tile it is somewhere in.
+    fn tile_of(&self, scene: &Scene<'_>, id: NodeId) -> Option<(&Tile, bool)> {
+        let tree = scene.tree;
+        tree.ancestors(id).take_while(|&at| at != scene.folder).find_map(|at| {
+            let (node, weight) = (tree.node(at), tree.node(at).weight(scene.metric));
+            let tile = self.tiles.iter().find(|tile| match tile.content {
+                Content::Item => tile.node == at,
+                Content::Rest { largest, .. } => {
+                    tile.node == node.parent && (1..=largest).contains(&weight)
+                }
+            });
+            tile.map(|tile| (tile, tile.node == id))
+        })
+    }
+
     /// Whether `pos` is on the thin frame of a folder, right next to what is in
     /// it. Nobody aims for that, so it should not count as a click on the folder.
     pub fn on_frame(&self, tile: &Tile, pos: Pos2, window: Rect) -> bool {
@@ -235,9 +293,15 @@ impl Treemap {
             window,
             view: self.view,
         };
-        if self.key.as_ref() != Some(&key) {
+        let is_new = self.key.as_ref() != Some(&key);
+        if is_new {
             self.tiles = map.tiles(&self.view);
             self.key = Some(key);
+        }
+        let search = scene.search.map(|(_, revision)| revision);
+        if is_new || (self.wanted.0.as_ref(), self.wanted.1) != (scene.highlight, search) {
+            self.looks = self.tiles.iter().map(|tile| scene.look(tile)).collect();
+            self.wanted = (scene.highlight.cloned(), search);
         }
     }
 
@@ -306,6 +370,11 @@ impl Treemap {
         &self.tiles
     }
 
+    #[cfg(test)]
+    pub fn looks(&self) -> &[Look] {
+        &self.looks
+    }
+
     fn tile_at(&self, pos: Pos2, window: Rect) -> Option<&Tile> {
         let mut tiles = self.tiles.iter().rev();
         let title = |tile: &&Tile| self.stuck_title(tile, window).is_some_and(|r| r.contains(pos));
@@ -371,33 +440,38 @@ fn draw(
     clear: Rect,
     full: Rect,
     tile: &Tile,
+    look: Look,
 ) {
     // Half the gap on each side. Tiny tiles would vanish behind a full gap.
     let rect = full.shrink(if full.width().min(full.height()) > 8.0 { 1.0 } else { 0.4 });
     let rounding = if rect.width().min(rect.height()) > 14.0 { 2.0 } else { 0.0 };
 
     if tile.content == Content::Item && scene.tree.node(tile.node).is_dir() {
-        painter.rect_filled(rect, rounding, palette.folder[usize::from(tile.depth % 2)]);
+        painter.rect_filled(rect, rounding, folder_fill(palette, tile, look));
         if tile.header > 0.0 {
             let title = Rect::from_min_size(rect.min, vec2(rect.width(), tile.header as f32));
             let x = title.x_range().intersection(clear.x_range()).shrink(5.0);
             let title = Rect::from_x_y_ranges(x, title.y_range());
-            draw_title(painter, palette, scene, tile.node, title);
+            draw_title(painter, palette, scene, tile.node, look, title);
         }
         return;
     }
 
     let mut fill = palette.kind(tile.kind);
-    let faded = scene.highlight.is_some_and(|wanted| !wanted.matches(scene.tree, tile));
+    let faded = look == Look::Faded;
     if scene.tree.node(tile.node).is_hidden() {
         theme::fill_hidden(painter, palette, rect, rounding, faded);
         fill = palette.surface;
     } else {
+        if look == Look::Found && tile.kind == Kind::Other {
+            // Gray alone is hard to tell from what is faded.
+            fill = fill.lerp_to_gamma(palette.ink, 0.35);
+        }
         if faded {
             fill = fill.lerp_to_gamma(palette.surface, 0.82);
         } else if tile.content != Content::Item {
             // Set apart from single files.
-            fill = fill.lerp_to_gamma(palette.surface, 0.5);
+            fill = fill.lerp_to_gamma(palette.surface, if look == Look::Found { 0.3 } else { 0.5 });
         }
         painter.rect_filled(rect, rounding, fill);
     }
@@ -411,7 +485,7 @@ fn draw(
                 scene.tree.name(tile.node).to_string_lossy(),
                 scene.tree.node(tile.node).weight(scene.metric),
             ),
-            Content::Rest { items, weight } => (small_items(items).into(), weight),
+            Content::Rest { items, weight, .. } => (small_items(items).into(), weight),
         };
         let label = one_line(painter, &name, 11.5, ink, space.width());
         let below = space.min + vec2(0.0, label.size().y);
@@ -423,20 +497,39 @@ fn draw(
     }
 }
 
+fn folder_fill(palette: &Palette, tile: &Tile, look: Look) -> Color32 {
+    let fill = palette.folder[usize::from(tile.depth % 2)];
+    if look == Look::Found { fill.lerp_to_gamma(palette.accent, 0.35) } else { fill }
+}
+
 /// Folder name on the left and, if there is room, its size on the right.
-fn draw_title(painter: &Painter, palette: &Palette, scene: &Scene<'_>, id: NodeId, rect: Rect) {
+fn draw_title(
+    painter: &Painter,
+    palette: &Palette,
+    scene: &Scene<'_>,
+    id: NodeId,
+    look: Look,
+    rect: Rect,
+) {
+    let (ink, ink_soft) = match look {
+        Look::Normal => (palette.ink, palette.ink_soft),
+        Look::Found => (palette.ink, palette.ink),
+        Look::Faded => [palette.ink, palette.ink_soft]
+            .map(|ink| ink.lerp_to_gamma(palette.surface, 0.6))
+            .into(),
+    };
     let mut room = rect.width();
     if room > 150.0 {
         let size = format_size(scene.tree.node(id).weight(scene.metric));
-        let size = one_line(painter, &size, 11.0, palette.ink_soft, room);
+        let size = one_line(painter, &size, 11.0, ink_soft, room);
         let pos = Pos2::new(rect.right() - size.size().x, rect.center().y - size.size().y / 2.0);
         room -= size.size().x + 8.0;
-        painter.galley(pos, size, palette.ink_soft);
+        painter.galley(pos, size, ink_soft);
     }
     let name = scene.tree.name(id).to_string_lossy();
-    let name = one_line(painter, &name, 11.5, palette.ink, room);
+    let name = one_line(painter, &name, 11.5, ink, room);
     let pos = Pos2::new(rect.left(), rect.center().y - name.size().y / 2.0);
-    painter.galley(pos, name, palette.ink);
+    painter.galley(pos, name, ink);
 }
 
 /// Text cut off with an ellipsis at `width`.
@@ -464,7 +557,7 @@ fn describe(ui: &mut Ui, scene: &Scene<'_>, tile: &Tile) {
             let name = tree.name(tile.node).to_string_lossy().into_owned();
             (name, node.weight(scene.metric), path.parent())
         }
-        Content::Rest { items, weight } => (small_items(items), weight, Some(path.as_path())),
+        Content::Rest { items, weight, .. } => (small_items(items), weight, Some(path.as_path())),
     };
     ui.strong(title);
 
@@ -488,7 +581,12 @@ fn describe(ui: &mut Ui, scene: &Scene<'_>, tile: &Tile) {
         ui.add(egui::Label::new(egui::RichText::new(folder.display().to_string()).small().weak()));
     }
     if tile.content != Content::Item {
-        ui.label(egui::RichText::new("Zoom in with the mouse wheel to see them").small().weak());
+        let found = scene.search.is_some_and(|(matches, _)| scene.is_found(matches, tile));
+        let text = match found {
+            true => "Some of what you search for is here. Zoom in with the mouse wheel to see it",
+            false => "Zoom in with the mouse wheel to see them",
+        };
+        ui.label(egui::RichText::new(text).small().weak());
     }
 }
 

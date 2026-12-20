@@ -11,8 +11,10 @@ mod scans;
 // They show Windows, which most people have.
 #[cfg(all(test, windows))]
 mod screenshots;
+mod search;
 mod settings;
 mod sys;
+mod table;
 mod task;
 mod theme;
 mod treemap;
