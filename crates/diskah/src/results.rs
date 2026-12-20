@@ -1,3 +1,5 @@
+mod changes;
+
 use std::cmp::Reverse;
 use std::collections::HashSet;
 use std::path::PathBuf;
@@ -8,8 +10,8 @@ use diskah_core::{
     SortBy, format_count, format_date, format_size, rescan, totals_by_extension,
 };
 use eframe::egui::{
-    self, Align, Key, Label, Layout, Modifiers, Panel, Response, RichText, ScrollArea, Sense, Ui,
-    vec2,
+    self, Align, Color32, Key, Label, Layout, Modifiers, Panel, Response, RichText, ScrollArea,
+    Sense, Ui, vec2,
 };
 use egui_extras::Column;
 
@@ -27,7 +29,9 @@ use crate::table::{
 };
 use crate::task::Task;
 use crate::theme;
-use crate::treemap::{Highlight, Scene, Treemap};
+use crate::treemap::{Highlight, Lit, Reason, Scene, Treemap};
+
+use changes::{ChangesBy, Comparison};
 
 const LARGEST: usize = 500;
 /// More than anyone would scroll through.
@@ -77,7 +81,20 @@ enum Tab {
     /// What the search found. Only there while something is searched for.
     Found,
     FileTypes,
+    /// What has changed since an earlier scan.
+    Changes,
 }
+
+/// In the order they are in, as many as fit next to each other in a narrow
+/// window.
+const TABS: [&[(Tab, &str)]; 2] = [
+    &[
+        (Tab::Contents, "Contents"),
+        (Tab::LargestFiles, "Largest files"),
+        (Tab::FileTypes, "File types"),
+    ],
+    &[(Tab::Changes, "Changes"), (Tab::Found, "Found")],
+];
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum TypesBy {
@@ -131,6 +148,7 @@ pub struct Results {
     sorts: [Sort; 3],
     sort_types: (TypesBy, bool),
     lists: Lists,
+    comparison: Comparison,
     treemap: Treemap,
     question: Option<Question>,
     running: Option<Running>,
@@ -146,6 +164,9 @@ pub struct Place {
     tab: Tab,
     sorts: [Sort; 3],
     sort_types: (TypesBy, bool),
+    /// The earlier scan it is compared with, if that was chosen by the user.
+    earlier: Option<u64>,
+    sort_changes: (ChangesBy, bool),
 }
 
 #[cfg(test)]
@@ -162,6 +183,7 @@ struct Lists {
     items: Option<(ItemsKey, Vec<NodeId>)>,
     /// What was seen last in each list, to start at the top if that changes.
     seen: [Option<List>; 3],
+    seen_changes: Option<(NodeId, (ChangesBy, bool), u64)>,
     /// How many items the search found, and their space. Not all may be listed.
     found: (usize, u64),
     types: Option<(TypesKey, Vec<KindTotal>)>,
@@ -199,6 +221,7 @@ impl Results {
             sorts: [Sort::LARGEST_FIRST; 3],
             sort_types: (TypesBy::Size, true),
             lists: Lists::default(),
+            comparison: Comparison::default(),
             treemap: Treemap::default(),
             question: None,
             running: None,
@@ -226,6 +249,8 @@ impl Results {
             tab: self.tab,
             sorts: self.sorts,
             sort_types: self.sort_types,
+            earlier: self.comparison.chosen,
+            sort_changes: self.comparison.sort,
         }
     }
 
@@ -240,6 +265,7 @@ impl Results {
         self.highlight = place.highlight;
         self.search = place.search;
         (self.tab, self.sorts, self.sort_types) = (place.tab, place.sorts, place.sort_types);
+        (self.comparison.chosen, self.comparison.sort) = (place.earlier, place.sort_changes);
     }
 
     /// Shows what went wrong.
@@ -577,6 +603,10 @@ impl Results {
     fn refresh_lists(&mut self, metric: Metric) {
         let tree = &self.scan.tree;
         self.search.refresh(tree, self.revision);
+        if self.tab == Tab::Changes {
+            self.comparison.refresh(tree, self.folder, self.revision, metric);
+            return;
+        }
         if self.tab == Tab::FileTypes {
             let key = (self.folder, self.sort_types, self.revision, metric);
             if self.lists.types.as_ref().is_none_or(|(old, _)| *old != key) {
@@ -621,8 +651,31 @@ impl Results {
         }
     }
 
+    /// What the arrow keys go through.
     fn items(&self) -> &[NodeId] {
-        self.lists.items.as_ref().map_or(&[], |(_, items)| items)
+        match self.tab {
+            Tab::Contents | Tab::LargestFiles | Tab::Found => {
+                self.lists.items.as_ref().map_or(&[], |(_, items)| items)
+            }
+            Tab::FileTypes => &[],
+            Tab::Changes => self.comparison.items(),
+        }
+    }
+
+    /// The folders that some of what is picked is in.
+    fn partly_picked(&self) -> HashSet<NodeId> {
+        let tree = &self.scan.tree;
+        self.picked.items().iter().flat_map(|&id| tree.ancestors(id).skip(1)).collect()
+    }
+
+    fn mark(&self, id: NodeId, partly: &HashSet<NodeId>) -> Option<Mark> {
+        if self.picked.contains(id) {
+            Some(Mark::Picked)
+        } else if partly.contains(&id) {
+            Some(Mark::Partly)
+        } else {
+            self.picked.around(&self.scan.tree, id).map(|_| Mark::Included)
+        }
     }
 
     /// The row of an item, or of the folder it is somewhere in.
@@ -718,9 +771,6 @@ impl Results {
             && pressed(Modifiers::NONE, Key::Enter)
         {
             actions.push(Action::Enter(id));
-        }
-        if self.tab == Tab::FileTypes {
-            return;
         }
         let step = i32::from(pressed(Modifiers::NONE, Key::ArrowDown))
             - i32::from(pressed(Modifiers::NONE, Key::ArrowUp));
@@ -969,27 +1019,52 @@ impl Results {
         Panel::left("table").frame(frame).default_size(width).min_size(320.0).show(ui, |ui| {
             self.search_box(ui, settings, actions);
             ui.add_space(2.0);
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 4.0;
-                ui.selectable_value(&mut self.tab, Tab::Contents, "Contents");
-                ui.selectable_value(&mut self.tab, Tab::LargestFiles, "Largest files");
-                ui.selectable_value(&mut self.tab, Tab::FileTypes, "File types");
-                if self.search.is_on()
-                    && ui.selectable_label(self.tab == Tab::Found, "Found").clicked()
-                {
-                    self.show_found();
-                }
-            });
+            self.tabs(ui);
             ui.add_space(2.0);
             self.refresh_lists(settings.metric);
-            if self.tab == Tab::FileTypes {
-                self.types_table(ui);
-                return;
+            match self.tab {
+                Tab::Contents | Tab::LargestFiles => self.items_table(ui, settings, actions),
+                Tab::Found => {
+                    self.found_summary(ui, actions);
+                    self.items_table(ui, settings, actions);
+                }
+                Tab::FileTypes => self.types_table(ui),
+                Tab::Changes => self.changes_table(ui, settings, actions),
             }
-            if self.tab == Tab::Found {
-                self.found_summary(ui, actions);
+        });
+    }
+
+    fn tabs(&mut self, ui: &mut Ui) {
+        const GAP: f32 = 4.0;
+        // Always with room for all of them, so that nothing moves when there is
+        // something to be found.
+        let font = egui::TextStyle::Button.resolve(ui.style());
+        let width = |text: &str| {
+            let text = ui.painter().layout_no_wrap(text.to_owned(), font.clone(), Color32::BLACK);
+            text.size().x + 2.0 * ui.spacing().button_padding.x + GAP
+        };
+        let all: f32 = TABS.iter().copied().flatten().map(|(_, label)| width(label)).sum();
+        let in_one_row = TABS.concat();
+        let rows = match all - GAP <= ui.available_width() {
+            true => &[&in_one_row[..]][..],
+            false => &TABS,
+        };
+        ui.scope(|ui| {
+            ui.spacing_mut().item_spacing = vec2(GAP, 2.0);
+            for &row in rows {
+                ui.horizontal(|ui| {
+                    for &(tab, label) in row {
+                        if (tab != Tab::Found || self.search.is_on())
+                            && ui.selectable_label(self.tab == tab, label).clicked()
+                        {
+                            match tab {
+                                Tab::Found => self.show_found(),
+                                _ => self.tab = tab,
+                            }
+                        }
+                    }
+                });
             }
-            self.items_table(ui, settings, actions);
         });
     }
 
@@ -1010,9 +1085,7 @@ impl Results {
             self.show_found();
         }
         self.refresh_lists(settings.metric);
-        let Some(&first) = self.items().first().filter(|_| self.tab != Tab::FileTypes) else {
-            return;
-        };
+        let Some(&first) = self.items().first() else { return };
         self.search.stop_typing(ui.ctx());
         if !self.picked.is_on() && self.selected_row().is_none() {
             actions.push(Action::Select(first));
@@ -1078,9 +1151,7 @@ impl Results {
         let selected = self.selected.and_then(|id| self.row_of(id));
         let scroll_to = self.scroll_to.take().and_then(|id| self.row_of(id));
         let scroll_to = scroll_to.and_then(|row| items.iter().position(|&id| id == row));
-        let picked = self.picked.items();
-        let partly: HashSet<NodeId> =
-            picked.iter().flat_map(|&id| tree.ancestors(id).skip(1)).collect();
+        let partly = self.partly_picked();
         let searched = (tab == Tab::Found).then(|| tree.path(self.folder));
         let show_share = tab != Tab::Found && ui.available_width() >= 390.0;
 
@@ -1120,16 +1191,10 @@ impl Results {
                 let id = items[row.index()];
                 let node = tree.node(id);
                 let weight = node.weight(settings.metric);
-                let mark = if self.picked.contains(id) {
-                    Some(Mark::Picked)
-                } else if partly.contains(&id) {
-                    Some(Mark::Partly)
-                } else {
-                    self.picked.around(tree, id).map(|_| Mark::Included)
-                };
+                let mark = self.mark(id, &partly);
                 row.set_selected(selected == Some(id) || mark == Some(Mark::Picked));
                 row.col(|ui| {
-                    name_cell(ui, tree, id, mark);
+                    name_cell(ui, tree, id, mark, None);
                     if let Some(searched) = &searched
                         && let Some(folder) = tree.path(id).parent()
                         && let Ok(folder) = folder.strip_prefix(searched)
@@ -1229,6 +1294,13 @@ impl Results {
                 ui.centered_and_justified(|ui| ui.weak("Nothing here takes up space."));
                 return;
             }
+            let found = || Some((self.search.matches()?, Reason::Searched, self.search.revision()));
+            let lit = match self.tab {
+                Tab::Changes => {
+                    self.comparison.grown().map(|(items, count)| (items, Reason::Grown, count))
+                }
+                _ => found(),
+            };
             let scene = Scene {
                 tree: &self.scan.tree,
                 kinds: &self.kinds,
@@ -1240,7 +1312,7 @@ impl Results {
                 inside_picked: self.picked.contains(self.folder)
                     || self.picked.around(&self.scan.tree, self.folder).is_some(),
                 highlight: self.highlight.as_ref(),
-                search: self.search.matches().map(|matches| (matches, self.search.revision())),
+                lit: lit.map(|(items, reason, count)| Lit { items, key: (reason, count) }),
             };
             let (response, target) = self.treemap.show(ui, &scene);
             let Some(tile) = target else { return };
@@ -1492,7 +1564,7 @@ impl Results {
                     }
                     ui.label(format_size(tree.node(id).weight(settings.metric)));
                     let names = ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                        name_cell(ui, tree, id, None);
+                        name_cell(ui, tree, id, None, None);
                         if let Some(folder) = path.parent().filter(|_| ui.available_width() > 40.0)
                         {
                             let folder = RichText::new(folder.display().to_string()).small().weak();
@@ -1555,12 +1627,12 @@ mod tests {
     use crate::sys::CTRL_HELD;
     use crate::treemap::Look;
 
-    struct State {
-        results: Results,
+    pub struct State {
+        pub results: Results,
         settings: Settings,
     }
 
-    fn harness(tree: Tree, deleting: Deleting) -> Harness<'static, State> {
+    pub fn harness(tree: Tree, deleting: Deleting) -> Harness<'static, State> {
         let state = State {
             results: Results::new(Scan::of(tree)),
             settings: Settings { deleting, ..Settings::default() },
@@ -1583,7 +1655,7 @@ mod tests {
         )
     }
 
-    fn names(harness: &Harness<'_, State>) -> Vec<String> {
+    pub fn names(harness: &Harness<'_, State>) -> Vec<String> {
         let results = &harness.state().results;
         let name = |&id| results.scan.tree.name(id).to_string_lossy().into_owned();
         results.items().iter().map(name).collect()
@@ -1850,7 +1922,7 @@ mod tests {
         harness.run_steps(3);
     }
 
-    fn click(harness: &mut Harness<'_, State>, label: &str) {
+    pub fn click(harness: &mut Harness<'_, State>, label: &str) {
         harness.get_by_label(label).click();
         harness.run_steps(3);
     }
@@ -1882,7 +1954,7 @@ mod tests {
     }
 
     /// Two clicks in short succession.
-    fn double_click(harness: &mut Harness<'_, State>, label: &str) {
+    pub fn double_click(harness: &mut Harness<'_, State>, label: &str) {
         let set_delay = |harness: &Harness<'_, State>, delay| {
             harness.ctx.options_mut(|o| o.input_options.max_double_click_delay = delay);
         };
@@ -2311,19 +2383,19 @@ mod tests {
     }
 
     /// Types into the search box, in place of what is there.
-    fn search(harness: &mut Harness<'_, State>, text: &str) {
+    pub fn search(harness: &mut Harness<'_, State>, text: &str) {
         harness.key_press_modifiers(CTRL_HELD, Key::F);
         harness.run_steps(2);
         harness.event(egui::Event::Text(text.to_owned()));
         harness.run_steps(3);
     }
 
-    fn press(harness: &mut Harness<'_, State>, key: Key) {
+    pub fn press(harness: &mut Harness<'_, State>, key: Key) {
         harness.key_press(key);
         harness.run_steps(3);
     }
 
-    fn look(harness: &Harness<'_, State>, name: &str) -> Look {
+    pub fn look(harness: &Harness<'_, State>, name: &str) -> Look {
         let results = &harness.state().results;
         let mut tiles = results.treemap.tiles().iter().zip(results.treemap.looks());
         *tiles.find(|(tile, _)| results.name(tile.node) == name).unwrap().1

@@ -118,7 +118,7 @@ pub struct Found {
 impl Matches {
     /// The scanned folder itself never matches, and neither does hidden space.
     pub fn new(tree: &Tree, query: &Query) -> Self {
-        let mut marks: Vec<u8> = (0..tree.len() as NodeId)
+        let marks = (0..tree.len() as NodeId)
             .into_par_iter()
             .map(|id| {
                 let is_match =
@@ -126,6 +126,20 @@ impl Matches {
                 if is_match { MATCH } else { 0 }
             })
             .collect();
+        Self::around(tree, marks)
+    }
+
+    /// As if exactly these had been searched for.
+    pub fn of(tree: &Tree, items: &[NodeId]) -> Self {
+        let mut marks = vec![0; tree.len()];
+        for &id in items {
+            marks[id as usize] = MATCH;
+        }
+        Self::around(tree, marks)
+    }
+
+    /// Marks what is in and around all that is marked as a match.
+    fn around(tree: &Tree, mut marks: Vec<u8>) -> Self {
         // Contents come after their folder.
         for id in 1..tree.len() {
             if marks[tree.node(id as NodeId).parent as usize] & (MATCH | WITHIN) != 0 {

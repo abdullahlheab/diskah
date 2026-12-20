@@ -49,17 +49,41 @@ pub struct Scene<'a> {
     /// Everything shown is part of a picked folder.
     pub inside_picked: bool,
     pub highlight: Option<&'a Highlight>,
-    /// What the search found, and a number that changes with it.
-    pub search: Option<(&'a Matches, u32)>,
+    pub lit: Option<Lit<'a>>,
+}
+
+/// What lights up while everything else fades, like what the search found.
+#[derive(Clone, Copy)]
+pub struct Lit<'a> {
+    pub items: &'a Matches,
+    /// Differs from that of anything else that was lit up before.
+    pub key: (Reason, u32),
+}
+
+/// Why something lights up.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Reason {
+    Searched,
+    Grown,
+}
+
+impl Reason {
+    /// For small items that can only be seen from closer up.
+    fn explain(self) -> &'static str {
+        match self {
+            Self::Searched => "Some of what you search for is here.",
+            Self::Grown => "Some of what has grown is here.",
+        }
+    }
 }
 
 /// How much a tile stands out.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Look {
     Normal,
-    /// Not what is highlighted or searched for.
+    /// Not what is highlighted or lit up.
     Faded,
-    /// What is searched for.
+    /// What is searched for, or lit up for another [`Reason`].
     Found,
 }
 
@@ -67,15 +91,15 @@ impl Scene<'_> {
     fn look(&self, tile: &Tile) -> Look {
         let (tree, id) = (self.tree, tile.node);
         if tile.content == Content::Item && tree.node(id).is_dir() {
-            return match self.search {
-                Some((matches, _)) if matches.is_match(id) => Look::Found,
-                Some((matches, _)) if !matches.includes(id) && !matches.any_in(id) => Look::Faded,
+            return match self.lit {
+                Some(Lit { items, .. }) if items.is_match(id) => Look::Found,
+                Some(Lit { items, .. }) if !items.includes(id) && !items.any_in(id) => Look::Faded,
                 _ => Look::Normal,
             };
         }
         let highlighted = self.highlight.is_none_or(|wanted| wanted.matches(tree, tile));
-        match self.search {
-            Some((matches, _)) if highlighted && self.is_found(matches, tile) => Look::Found,
+        match self.lit {
+            Some(lit) if highlighted && self.is_found(lit.items, tile) => Look::Found,
             None if highlighted => Look::Normal,
             _ => Look::Faded,
         }
@@ -103,9 +127,9 @@ impl Scene<'_> {
 pub struct Treemap {
     key: Option<Key>,
     tiles: Vec<Tile>,
-    /// One for each tile, and the highlight and search they are for.
+    /// One for each tile, and the highlight and lit items they are for.
     looks: Vec<Look>,
-    wanted: (Option<Highlight>, Option<u32>),
+    wanted: (Option<Highlight>, Option<(Reason, u32)>),
     /// The tile a click or context menu refers to.
     target: Option<Tile>,
     view: View,
@@ -298,10 +322,10 @@ impl Treemap {
             self.tiles = map.tiles(&self.view);
             self.key = Some(key);
         }
-        let search = scene.search.map(|(_, revision)| revision);
-        if is_new || (self.wanted.0.as_ref(), self.wanted.1) != (scene.highlight, search) {
+        let lit = scene.lit.map(|lit| lit.key);
+        if is_new || (self.wanted.0.as_ref(), self.wanted.1) != (scene.highlight, lit) {
             self.looks = self.tiles.iter().map(|tile| scene.look(tile)).collect();
-            self.wanted = (scene.highlight.cloned(), search);
+            self.wanted = (scene.highlight.cloned(), lit);
         }
     }
 
@@ -581,11 +605,10 @@ fn describe(ui: &mut Ui, scene: &Scene<'_>, tile: &Tile) {
         ui.add(egui::Label::new(egui::RichText::new(folder.display().to_string()).small().weak()));
     }
     if tile.content != Content::Item {
-        let found = scene.search.is_some_and(|(matches, _)| scene.is_found(matches, tile));
-        let text = match found {
-            true => "Some of what you search for is here. Zoom in with the mouse wheel to see it",
-            false => "Zoom in with the mouse wheel to see them",
-        };
+        let mut text = "Zoom in with the mouse wheel to see them".to_owned();
+        if let Some(lit) = scene.lit.filter(|lit| scene.is_found(lit.items, tile)) {
+            text = format!("{} {text}", lit.key.0.explain());
+        }
         ui.label(egui::RichText::new(text).small().weak());
     }
 }

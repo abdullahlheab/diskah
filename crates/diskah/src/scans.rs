@@ -9,12 +9,17 @@ use diskah_core::{Progress, ScanError, scan};
 use eframe::egui;
 
 use crate::drives::{self, Drive};
+use crate::history::History;
 use crate::results::Results;
 use crate::sys::hidden;
 use crate::task::Task;
 
 #[derive(Default)]
-pub struct Scans(Vec<Entry>);
+pub struct Scans {
+    entries: Vec<Entry>,
+    /// Where they are remembered, if they are.
+    history: Option<History>,
+}
 
 struct Entry {
     folder: PathBuf,
@@ -56,6 +61,7 @@ impl Running {
         folder: PathBuf,
         expected: Option<u64>,
         earlier: Option<Earlier>,
+        history: Option<History>,
     ) -> Self {
         let progress = Arc::new(Progress::default());
         let task = Task::spawn(ctx, {
@@ -76,10 +82,14 @@ impl Running {
                     }
                     None => scan(&folder, &progress)?,
                 };
-                if let Some(drive) = drives::at(&folder) {
-                    measured = hidden::add(&mut scan, &drive, &measured, &progress)?;
+                let drive = drives::at(&folder);
+                if let Some(drive) = &drive {
+                    measured = hidden::add(&mut scan, drive, &measured, &progress)?;
                 }
                 let mut results = Results::new(scan);
+                if let Some(history) = history {
+                    results.remember(history.of(&folder, drive.map(|drive| drive.serial)));
+                }
                 if let Some(place) = place {
                     results.go_to(place);
                 }
@@ -105,6 +115,11 @@ impl Drop for Running {
 }
 
 impl Scans {
+    /// Whether and where to remember scans from now on.
+    pub fn remember(&mut self, history: Option<History>) {
+        self.history = history;
+    }
+
     /// Scans `folder`, instead of any earlier scan of it.
     pub fn start(&mut self, ctx: &egui::Context, folder: PathBuf, drive: Option<Drive>) {
         self.replace(ctx, folder, drive, true);
@@ -120,17 +135,18 @@ impl Scans {
         everything: bool,
     ) {
         let (mut others, mut earlier) = (Vec::new(), None);
-        for entry in self.0.drain(..) {
+        for entry in self.entries.drain(..) {
             if entry.folder != folder {
                 others.extend(entry.drive.is_some().then_some(entry));
             } else if let State::Ready { results, measured, .. } = entry.state {
                 earlier = Some(Earlier { results, measured, everything });
             }
         }
-        self.0 = others;
+        self.entries = others;
         let expected = drive.as_ref().map(Drive::used);
-        let state = State::Running(Running::start(ctx, folder.clone(), expected, earlier));
-        self.0.push(Entry { folder, drive, state });
+        let history = self.history.clone();
+        let running = Running::start(ctx, folder.clone(), expected, earlier, history);
+        self.entries.push(Entry { folder, drive, state: State::Running(running) });
     }
 
     /// Scans all `drives` that have not been scanned yet, at the same time, and
@@ -139,7 +155,7 @@ impl Scans {
     /// Network drives are left alone. They can be huge and slow, and other
     /// people may be working on them.
     pub fn start_drives(&mut self, ctx: &egui::Context, drives: &[Drive]) {
-        self.0.retain(|entry| {
+        self.entries.retain(|entry| {
             entry.drive.as_ref().is_some_and(|old| drives.iter().any(|drive| drive.is_same(old)))
         });
         for drive in drives {
@@ -156,20 +172,20 @@ impl Scans {
     }
 
     pub fn get(&self, folder: &Path) -> Option<&State> {
-        self.0.iter().find(|entry| entry.folder == folder).map(|entry| &entry.state)
+        self.entries.iter().find(|entry| entry.folder == folder).map(|entry| &entry.state)
     }
 
     pub fn get_mut(&mut self, folder: &Path) -> Option<&mut State> {
-        self.0.iter_mut().find(|entry| entry.folder == folder).map(|entry| &mut entry.state)
+        self.entries.iter_mut().find(|entry| entry.folder == folder).map(|entry| &mut entry.state)
     }
 
     pub fn any_running(&self) -> bool {
-        self.0.iter().any(|entry| matches!(entry.state, State::Running(_)))
+        self.entries.iter().any(|entry| matches!(entry.state, State::Running(_)))
     }
 
     /// Takes in the scans that have finished.
     pub fn pick_up(&mut self) {
-        for entry in &mut self.0 {
+        for entry in &mut self.entries {
             let State::Running(running) = &entry.state else { continue };
             let Some(result) = running.task.poll() else { continue };
             entry.state = match result {

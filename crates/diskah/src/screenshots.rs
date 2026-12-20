@@ -8,11 +8,12 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use diskah_core::{Metric, ROOT, Scan, Tree};
+use diskah_core::{Metric, ROOT, Scan, Snapshot, Tree};
 use eframe::egui::{Event, Key, Theme, UiBuilder, pos2};
 use egui_kittest::Harness;
 use egui_kittest::kittest::Queryable;
 
+use crate::history::{self, DAY, History};
 use crate::results::Results;
 use crate::settings::Settings;
 use crate::sys::{CTRL_HELD, hidden};
@@ -35,6 +36,11 @@ fn add(files: &mut Vec<(String, u64)>, folder: &str, names: &[&str], count: usiz
 }
 
 fn tree() -> Tree {
+    tree_without(&[])
+}
+
+/// As it was before anything was in these folders.
+fn tree_without(folders: &[&str]) -> Tree {
     let mut files = Vec::new();
     let mut put = |folder: &str, names: &[&str], count, gb: f64| {
         add(&mut files, folder, names, count, gb * GB);
@@ -58,6 +64,7 @@ fn tree() -> Tree {
     put("Projects/simulator/results", &["run_#.csv", "run_#.parquet"], 60, 9.5);
     put("Music", &["track_#.flac", "track_#.mp3"], 210, 11.0);
     put("Documents/Scans", &["scan_#.pdf"], 70, 2.1);
+    files.retain(|(path, _)| !folders.iter().any(|folder| path.starts_with(folder)));
     let files: Vec<_> = files.iter().map(|(path, size)| (path.as_str(), *size)).collect();
     let mut tree = Tree::from_files(PathBuf::from(r"C:\"), &files);
     let apps = [
@@ -129,6 +136,32 @@ fn file_types() {
     harness.run_steps(3);
     harness.get_by_label(".pak").click();
     save(&mut harness, "file-types.png");
+}
+
+#[test]
+#[ignore = "writes the README's pictures"]
+fn changes() {
+    let dir = tempfile::tempdir().unwrap();
+    let earlier = History::new(dir.path().to_owned()).of(Path::new("C:"), None);
+    let new = ["Games/Deep Harbor", "Videos/Exports", "Projects/simulator/target", "Photos/2025"];
+    let mut before = tree_without(&new);
+    let larger = before.largest_files(ROOT, Metric::OnDisk, 400);
+    for id in larger.into_iter().filter(|id| id % 9 == 0) {
+        before.remove(id);
+    }
+    earlier.save(&Snapshot::new(&before, history::now() - 31 * DAY, true)).unwrap();
+
+    let mut harness = results(Theme::Dark);
+    harness.state_mut().remember(earlier);
+    harness.get_by_label("Changes").click();
+    for _ in 0..100 {
+        harness.run_steps(2);
+        if harness.query_all_by_label("new").count() > 0 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    save(&mut harness, "changes.png");
 }
 
 #[test]

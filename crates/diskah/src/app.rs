@@ -4,6 +4,7 @@ use std::time::Duration;
 use diskah_core::{format_count, format_size};
 use eframe::egui::{self, Align, Layout, RichText, Ui};
 
+use crate::history::History;
 use crate::home::{self, Home, ListDrives, usage_bar};
 use crate::scans::{Running, Scans, State};
 use crate::settings::{self, Settings};
@@ -18,6 +19,8 @@ pub struct App {
     updates: Updates,
     home: Home,
     scans: Scans,
+    /// Where scans are remembered, if the settings allow it.
+    history: Option<History>,
     /// The scan on the screen, or else it is the start screen.
     open: Option<PathBuf>,
     administrator: Administrator,
@@ -40,6 +43,7 @@ impl App {
         ctx: &egui::Context,
         storage: Option<&dyn eframe::Storage>,
         list_drives: ListDrives,
+        history: Option<History>,
         folder: Option<PathBuf>,
     ) -> Self {
         theme::install(ctx);
@@ -53,16 +57,24 @@ impl App {
             updates: Updates::default(),
             home,
             scans: Scans::default(),
+            history,
             open: None,
             administrator: Administrator::No,
             #[cfg(target_os = "macos")]
             ctrl_click: CtrlClick::default(),
         };
+        app.remember_scans();
         match folder {
             Some(folder) => app.scan(ctx, folder, true),
             None => app.go_home(ctx, None),
         }
         app
+    }
+
+    /// As the settings say.
+    fn remember_scans(&mut self) {
+        let history = self.history.clone().filter(|_| self.settings.remember_scans);
+        self.scans.remember(history);
     }
 
     fn go_home(&mut self, ctx: &egui::Context, error: Option<String>) {
@@ -164,6 +176,14 @@ impl App {
             ctx.set_theme(self.settings.theme);
             if !self.settings_open {
                 self.updates.closed();
+                self.remember_scans();
+                if let Some(history) = &self.history
+                    && !self.settings.remember_scans
+                {
+                    // Not right when it is turned off, which can be a mistake.
+                    let history = history.clone();
+                    std::thread::spawn(move || history.clear());
+                }
             } else if let Some(installer) = self.updates.take_installer() {
                 match update::install(&installer) {
                     Ok(()) => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
@@ -295,6 +315,7 @@ pub fn top_bar(ui: &mut Ui, left: impl FnOnce(&mut Ui), right: impl FnOnce(&mut 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Write;
     use std::sync::Arc;
 
     use crate::drives::Drive;
@@ -316,19 +337,34 @@ mod tests {
 
     /// Never scans the real drives: these stand in for them.
     fn harness(drives: Vec<Drive>, folder: Option<PathBuf>) -> Harness<'static, App> {
+        with_history(drives, None, folder)
+    }
+
+    fn with_history(
+        drives: Vec<Drive>,
+        history: Option<History>,
+        folder: Option<PathBuf>,
+    ) -> Harness<'static, App> {
         let list_drives = Arc::new(move || drives.clone());
         let harness = Harness::builder().with_size([1100.0, 700.0]).build_ui_state(
             |ui, app: &mut App| app.show(ui),
-            App::new(&egui::Context::default(), None, list_drives, folder),
+            App::new(&egui::Context::default(), None, list_drives, history, folder),
         );
         theme::install(&harness.ctx);
         harness
     }
 
+    /// A Mac does not say how much space a file takes before it is on the drive.
+    fn write(path: &Path, size: usize) {
+        let mut file = std::fs::File::create(path).unwrap();
+        file.write_all(&vec![1; size]).unwrap();
+        file.sync_all().unwrap();
+    }
+
     /// A folder with one file, posing as a drive.
     fn drive(label: &str, file: &str) -> (tempfile::TempDir, Drive) {
         let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join(file), vec![1; 300_000]).unwrap();
+        write(&dir.path().join(file), 300_000);
         let drive = Drive {
             path: dir.path().to_owned(),
             label: label.to_owned(),
@@ -391,7 +427,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let folder = dir.path().join("videos");
         std::fs::create_dir(&folder).unwrap();
-        std::fs::write(folder.join("old.mp4"), vec![1; 300_000]).unwrap();
+        write(&folder.join("old.mp4"), 300_000);
         let path = dir.path().to_owned();
         let mut harness = harness(Vec::new(), Some(path.clone()));
         let is_ready = |app: &App| matches!(app.scans.get(&path), Some(State::Ready { .. }));
@@ -406,7 +442,7 @@ mod tests {
         for (modifiers, name) in
             [(egui::Modifiers::NONE, "quick.mp4"), (egui::Modifiers::SHIFT, "full.mp4")]
         {
-            std::fs::write(folder.join(name), vec![1; 300_000]).unwrap();
+            write(&folder.join(name), 300_000);
             harness.key_press_modifiers(modifiers, egui::Key::F5);
             harness.run_steps(2);
             wait(&mut harness, is_ready);
@@ -507,7 +543,7 @@ mod tests {
     #[test]
     fn scanning_a_folder_leads_to_its_results() {
         let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join("video.mp4"), vec![1; 300_000]).unwrap();
+        write(&dir.path().join("video.mp4"), 300_000);
         let folder = dir.path();
         let mut harness = harness(Vec::new(), Some(folder.to_owned()));
         wait(&mut harness, |app| matches!(app.scans.get(folder), Some(State::Ready { .. })));
@@ -535,6 +571,58 @@ mod tests {
         harness.get_by_label("Check for updates").scroll_to_me();
         harness.run_steps(30);
         assert!(window.contains_rect(harness.get_by_label("Check for updates").rect()));
+    }
+
+    #[test]
+    fn scans_are_remembered_to_see_what_changed() {
+        let (dir, drive) = drive("Drive", "same.mp4");
+        let scans = tempfile::tempdir().unwrap();
+        let history = History::new(scans.path().join("scans"));
+        let earlier = history.of(&drive.path, None);
+        let now = crate::history::now();
+        let mut harness = with_history(vec![drive.clone()], Some(history), None);
+        let wait_for = |harness: &mut Harness<'_, App>, count| {
+            wait(harness, |app| is_ready(app, &drive) && earlier.times(now).len() == count);
+        };
+        wait_for(&mut harness, 1);
+        click_card(&harness, &drive);
+        harness.run_steps(3);
+        harness.get_by_label("Changes").click();
+        harness.run_steps(3);
+        assert!(harness.query_by_label_contains("Nothing to compare with yet").is_some());
+
+        write(&dir.path().join("new.mp4"), 3_000_000);
+        // Within the same second, it would only replace the first one.
+        std::thread::sleep(Duration::from_millis(1100));
+        harness.get_by_label("Rescan").click();
+        harness.run_steps(1);
+        wait(&mut harness, |app| is_ready(app, &drive));
+        wait(&mut harness, |app| app.scans.get(&drive.path).is_some());
+        for _ in 0..200 {
+            if harness.query_all_by_label("new.mp4").count() > 0 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+            harness.step();
+        }
+        assert!(harness.query_all_by_label("new").count() > 0);
+
+        // Nothing is forgotten until the settings are closed.
+        harness.get_by_label("Settings").click();
+        harness.run_steps(3);
+        harness.get_by_label("Remember scans").scroll_to_me();
+        harness.run_steps(30);
+        harness.get_by_label("Remember scans").click();
+        harness.run_steps(3);
+        assert!(!earlier.times(now).is_empty());
+        harness.get_by_label("Done").click();
+        harness.run_steps(3);
+        wait_for(&mut harness, 0);
+        harness.get_by_label("Rescan").click();
+        harness.run_steps(1);
+        wait(&mut harness, |app| is_ready(app, &drive));
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(!scans.path().join("scans").exists());
     }
 
     #[test]

@@ -849,6 +849,7 @@ name = "diskah-core"
 version = "0.2.1"
 dependencies = [
  "libc",
+ "miniz_oxide 0.9.1",
  "rayon",
  "serde",
  "tempfile",

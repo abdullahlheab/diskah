@@ -63,7 +63,7 @@ impl Sort {
 
 /// The way file managers do it: upper and lower case are the same, and numbers
 /// are in order of their value, so that 2 comes before 10.
-fn compare_names(mut a: &[u8], mut b: &[u8]) -> Ordering {
+pub fn compare_names(mut a: &[u8], mut b: &[u8]) -> Ordering {
     loop {
         let order = match (a, b) {
             ([], _) | (_, []) => return a.len().cmp(&b.len()),

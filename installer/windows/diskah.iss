@@ -52,6 +52,10 @@ Filename: "{app}\diskah.exe"; Description: "Start diskah"; Flags: nowait postins
 ; After an update from within the app, which runs this without any questions.
 Filename: "{app}\diskah.exe"; Flags: nowait; Check: IsUpdate
 
+[UninstallDelete]
+; The scans it remembers to compare with, which hold names of files.
+Type: filesandordirs; Name: "{userappdata}\diskah\data\scans"
+
 [Code]
 function IsUpdate: Boolean;
 begin

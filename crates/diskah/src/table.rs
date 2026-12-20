@@ -101,8 +101,15 @@ pub enum Mark {
     Partly,
 }
 
-/// Icon and name, or a mark in place of the icon.
-pub fn name_cell(ui: &mut Ui, tree: &Tree, id: NodeId, mark: Option<Mark>) {
+/// Icon and name, or a mark in place of the icon. What is special about the
+/// item goes before its name, where it cannot be cut off.
+pub fn name_cell(
+    ui: &mut Ui,
+    tree: &Tree,
+    id: NodeId,
+    mark: Option<Mark>,
+    remark: Option<&'static str>,
+) {
     let node = tree.node(id);
     let name = tree.name(id);
     if let Some(mark) = mark {
@@ -128,7 +135,7 @@ pub fn name_cell(ui: &mut Ui, tree: &Tree, id: NodeId, mark: Option<Mark>) {
     } else {
         swatch(ui, Kind::of(name));
     }
-    let remark = [
+    let special = [
         (Flags::LINK, "link"),
         (Flags::UNREADABLE, "no access"),
         (Flags::ONLINE_ONLY, "online-only"),
@@ -136,7 +143,7 @@ pub fn name_cell(ui: &mut Ui, tree: &Tree, id: NodeId, mark: Option<Mark>) {
     ]
     .into_iter()
     .find(|&(flag, _)| node.flags.contains(flag));
-    if let Some((_, remark)) = remark {
+    for remark in remark.into_iter().chain(special.map(|(_, remark)| remark)) {
         ui.label(RichText::new(remark).small().weak());
     }
     ui.add(Label::new(name.to_string_lossy()).truncate());
@@ -148,7 +155,7 @@ pub fn swatch(ui: &mut Ui, kind: Kind) {
     ui.painter().rect_filled(mark, CornerRadius::same(2), theme::palette(ui).kind(kind));
 }
 
-fn folder_icon(ui: &mut Ui) {
+pub fn folder_icon(ui: &mut Ui) {
     let (rect, _) = ui.allocate_exact_size(vec2(14.0, 14.0), Sense::hover());
     let color = theme::palette(ui).ink_soft;
     let body = Rect::from_min_max(rect.min + vec2(0.5, 3.5), rect.max - vec2(0.5, 1.5));

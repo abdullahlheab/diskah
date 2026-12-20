@@ -20,14 +20,28 @@ pub enum Deleting {
     RecycleBinAndPermanent,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
     pub deleting: Deleting,
     pub metric: Metric,
     pub theme: ThemePreference,
+    /// To see later what has changed.
+    pub remember_scans: bool,
     /// Last scanned folders, newest first.
     pub recent: Vec<PathBuf>,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            deleting: Deleting::default(),
+            metric: Metric::default(),
+            theme: ThemePreference::default(),
+            remember_scans: true,
+            recent: Vec::new(),
+        }
+    }
 }
 
 impl Settings {
@@ -87,6 +101,18 @@ fn sections(ui: &mut Ui, settings: &mut Settings, updates: &mut Updates) {
         "The full length of every file, wherever it is stored.",
     );
 
+    section(ui, "Comparing");
+    let soft = theme::palette(ui).ink_soft;
+    ui.checkbox(&mut settings.remember_scans, "Remember scans");
+    ui.label(
+        RichText::new(
+            "To see later what has changed. Names and sizes of everything over 1 MB stay on this \
+             computer. Turning this off deletes them.",
+        )
+        .small()
+        .color(soft),
+    );
+
     section(ui, "Appearance");
     ui.horizontal(|ui| {
         ui.selectable_value(
@@ -136,6 +162,14 @@ mod tests {
             settings.remember(Path::new(folder));
         }
         assert_eq!(settings.recent, ["f", "e", "d", "c", "a"].map(PathBuf::from));
+    }
+
+    #[test]
+    fn settings_from_older_versions_get_what_is_new() {
+        let old = r#"{"deleting":"Off","recent":["a"]}"#;
+        let settings: Settings = serde_json::from_str(old).unwrap();
+        assert_eq!(settings.deleting, Deleting::Off);
+        assert!(settings.remember_scans);
     }
 
     #[test]

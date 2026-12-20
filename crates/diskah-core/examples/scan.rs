@@ -3,8 +3,9 @@
 //! `cargo run --release -p diskah-core --example scan -- C:\`
 
 use std::path::PathBuf;
+use std::time::Instant;
 
-use diskah_core::{Metric, Progress, ROOT, format_count, format_size, rescan, scan};
+use diskah_core::{Metric, Progress, ROOT, Snapshot, format_count, format_size, rescan, scan};
 
 fn main() {
     let path = std::env::args_os().nth(1).map_or_else(|| PathBuf::from("."), PathBuf::from);
@@ -32,6 +33,9 @@ fn main() {
     {
         println!("  time again  {:.2?}", again.elapsed);
     }
+    let start = Instant::now();
+    let remembered = Snapshot::new(tree, 0, true).to_bytes().len();
+    println!("  remembered  {} in {:.2?}", format_size(remembered as u64), start.elapsed());
 
     let mut children: Vec<_> = tree.children(ROOT).collect();
     children.sort_unstable_by_key(|&id| std::cmp::Reverse(tree.node(id).weight(Metric::OnDisk)));

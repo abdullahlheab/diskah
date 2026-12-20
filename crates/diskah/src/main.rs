@@ -4,6 +4,7 @@
 mod app;
 mod delete;
 mod drives;
+mod history;
 mod home;
 mod picked;
 mod results;
@@ -30,6 +31,7 @@ fn main() -> eframe::Result {
     sys::admin::prepare();
     let folder = std::env::args_os().nth(1).map(PathBuf::from);
     let drives = Arc::new(drives::list);
+    let history = history::History::of_this_user();
     // A Mac app brings its icon along, in the shape that fits there.
     let icon = match cfg!(target_os = "macos") {
         true => egui::IconData::default(),
@@ -48,6 +50,9 @@ fn main() -> eframe::Result {
     eframe::run_native(
         "diskah",
         options,
-        Box::new(|cc| Ok(Box::new(app::App::new(&cc.egui_ctx, cc.storage, drives, folder)))),
+        Box::new(|cc| {
+            let app = app::App::new(&cc.egui_ctx, cc.storage, drives, history, folder);
+            Ok(Box::new(app))
+        }),
     )
 }
