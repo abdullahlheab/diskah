@@ -15,30 +15,27 @@
 - [x] macOS and Linux
 - [x] Light and dark
 - [x] Downloads for each system, releases on GitHub and updates from within the app
-
-## Next: instant scans
-
-NTFS keeps a list of every file on the drive, the master file table. Reading that list directly
-instead of walking through folders is how WizTree scans a drive in seconds.
-
-- [ ] Read the master file table when running as administrator
-- [ ] "Restart as administrator" button, with the current scanner as the fallback
-- [ ] See into protected folders, and tell restore points apart from the rest of the hidden space
-- [ ] Correct the outdated sizes Windows lists for some files
+- [x] Reading a drive's own list of files as administrator, with the folders as the fallback
+- [x] Seeing into protected folders, and restore points apart from the rest of the hidden space
+- [x] Rescanning only what changed, on Windows
+- [x] Comparing with an earlier scan: what grew since last month?
+- [x] Finding duplicate files
+- [x] Terminal version on top of `diskah-core`
+- [x] Linux on ARM
 
 ## Later
 
-- [ ] Rescan only what changed
-- [ ] Compare two scans: what grew since last month?
-- [ ] Find duplicate files
-- [ ] Terminal version on top of `diskah-core`
-- [ ] Linux on ARM
-- [ ] Signed downloads, so that Windows and macOS open them without a warning
+- [ ] Signed downloads, so that Windows and macOS open them without a warning. Certificates cost
+      money every year and are issued to a person, after checking who that is
 
 ## Decisions
 
 **Own directory walker.** On Windows it asks for whole folders at a time, including the space each file
 takes and its hard-link identity. The usual libraries need an extra system call per file for that.
+
+**The master file table needs an administrator.** NTFS keeps a list of every file on the drive there,
+and reading it at once takes seconds where going through the folders can take minutes. But Windows
+only lets administrators read it, so diskah offers to restart that way and works without it too.
 
 **Four colours.** More than three hues plus grey can no longer be told apart by colour-blind people
 when any two can end up side by side, as they do in a treemap. The file types list has the detail.

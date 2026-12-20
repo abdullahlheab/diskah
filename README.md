@@ -11,7 +11,10 @@ Every rectangle is a file, as big as its share of the space, inside the folders 
 colour says what kind of file it is.
 
 - **Fast.** On Windows, 1.46 million files on an NVMe drive take about 10 seconds, or a little under
-  a minute the first time, before the folders are in memory. No administrator rights needed.
+  a minute the first time, before the folders are in memory. No administrator rights needed, but
+  with them diskah reads the drive's own list of files instead of going through the folders.
+- **Faster the second time.** On Windows, a rescan asks the drive what has changed and only looks
+  there. For the same 1.46 million files that takes less than a second.
 - **All drives at once.** Every drive is scanned as soon as diskah starts, side by side, so each is
   ready by the time you open it.
 - **Honest sizes.** Counts the space files really take on the drive: compressed and sparse files at
@@ -23,6 +26,10 @@ colour says what kind of file it is.
   where all of it is. Click a column to sort files by name, size or date.
 - **Search that shows you where.** Type part of a name, and everything found is listed and lights up
   on the map while the rest fades.
+- **What has grown?** diskah remembers its scans, so it can show what takes more or less space than
+  yesterday, last month or last year.
+- **Duplicates.** Finds files with the same contents, whatever they are called, and selects all but
+  one of each for you.
 - **Down to the smallest file.** Files too small to draw are merged into one block. Zoom in and the
   block splits up into single files, each still in its place.
 - **Clean up in one go.** Press Ctrl once and every click adds a file or folder to the selection.
@@ -30,10 +37,16 @@ colour says what kind of file it is.
 - **Careful deleting.** To the Recycle Bin or Trash by default. The settings can turn deleting off,
   or add permanent deletion. The system itself, whole drives and your user folder are always
   refused.
+- **In the terminal too.** [A second version](#in-the-terminal) works without a window, also on
+  servers.
 
 ![A search for "track" lists what it found, and those files stand out on the map](docs/images/search.png)
 
 ![The same drive with all .pak files highlighted](docs/images/file-types.png)
+
+![The same drive compared with a month ago. What is new or has grown stands out on the map](docs/images/changes.png)
+
+![Files that exist more than once, with the extra copies selected](docs/images/duplicates.png)
 
 ## Getting it
 
@@ -42,11 +55,14 @@ colour says what kind of file it is.
 | Windows 10 or 11 | **[diskah-setup.exe](https://github.com/abdullahlheab/diskah/releases/latest/download/diskah-setup.exe)** |
 | macOS 11 or newer, Apple and Intel | **[diskah-mac.dmg](https://github.com/abdullahlheab/diskah/releases/latest/download/diskah-mac.dmg)** |
 | Linux, 64-bit Intel and AMD | **[diskah-linux-x86_64.AppImage](https://github.com/abdullahlheab/diskah/releases/latest/download/diskah-linux-x86_64.AppImage)** |
+| Linux, 64-bit ARM | **[diskah-linux-aarch64.AppImage](https://github.com/abdullahlheab/diskah/releases/latest/download/diskah-linux-aarch64.AppImage)** |
 
 None of them is signed, because certificates for that cost money every year. Windows and macOS
 therefore warn you the first time. Below is how to open diskah anyway, if you trust the download.
 
 To get a newer version on any of them, open **Settings** in diskah and press **Check for updates**.
+
+The version for the terminal is [further down](#in-the-terminal).
 
 ### Windows
 
@@ -74,6 +90,8 @@ chmod +x diskah-linux-x86_64.AppImage
 ./diskah-linux-x86_64.AppImage
 ```
 
+On ARM, write `aarch64` instead of `x86_64`.
+
 It needs a system from 2022 or newer, such as Ubuntu 22.04 or Debian 12. If it does not start, for
 example because your system lacks FUSE, add `--appimage-extract-and-run` to the second line. There is
 nothing to install, so to remove diskah, delete the file.
@@ -87,7 +105,8 @@ Studio Build Tools, which the Rust installer offers to set up, and on a Mac `xco
 cargo install --git https://github.com/abdullahlheab/diskah diskah
 ```
 
-Then run `diskah`, or `diskah some/folder` to scan just one folder.
+Then run `diskah`, or `diskah some/folder` to scan just one folder. For the terminal version, put
+`diskah-cli` at the end of that line instead of `diskah`.
 
 ## Using it
 
@@ -109,7 +128,7 @@ On a Mac, use <kbd>Cmd</kbd> wherever it says <kbd>Ctrl</kbd> here.
 | <kbd>Backspace</kbd> | Up one folder |
 | <kbd>↑</kbd> <kbd>↓</kbd> | Move through the list |
 | <kbd>Del</kbd>, <kbd>Shift</kbd>+<kbd>Del</kbd> | Delete, after asking. The second is permanent, if allowed in the settings |
-| <kbd>F5</kbd>, on a Mac <kbd>Cmd</kbd>+<kbd>R</kbd> | Scan again |
+| <kbd>F5</kbd>, on a Mac <kbd>Cmd</kbd>+<kbd>R</kbd> | Scan again. With <kbd>Shift</kbd>, read everything instead of only what changed |
 
 A search looks through the names of all files and folders in the folder you are in, and a button
 extends it to the whole scan. Capitals make no difference, and several words can be in any order.
@@ -122,20 +141,70 @@ anything out, not even a second click on the same item. Hold <kbd>Ctrl</kbd> and
 take it out, and press <kbd>Ctrl</kbd>+<kbd>Z</kbd> if that was a mistake. Before anything is
 deleted, diskah lists everything, and you can still remove single items from that list.
 
+**Changes** compares with an earlier scan, the one closest to a month ago unless you pick another.
+There is nothing to compare with after the very first scan, so it starts to be useful after a while.
+
+**Duplicates** first compares files by size, then a few small parts of them, and only reads those in
+full that still look the same. It leaves out files under 1 MB. **Select extras** selects all copies
+but one, and prefers to keep the one that is not in Downloads and not called something like
+"report (1).pdf". Right before anything is deleted, diskah checks that the copy to be kept is still
+there and unchanged.
+
+## In the terminal
+
+`diskah-cli` is a small program of its own. It shows what takes up space in a folder, and never
+changes or deletes anything.
+
+![A folder in the terminal, with a list on the left and a treemap drawn with coloured blocks on the right](docs/images/terminal.svg)
+
+| | |
+|---|---|
+| Windows | [diskah-cli-windows.zip](https://github.com/abdullahlheab/diskah/releases/latest/download/diskah-cli-windows.zip) |
+| macOS, Apple and Intel | [diskah-cli-mac.tar.gz](https://github.com/abdullahlheab/diskah/releases/latest/download/diskah-cli-mac.tar.gz) |
+| Linux, 64-bit Intel and AMD | [diskah-cli-linux-x86_64.tar.gz](https://github.com/abdullahlheab/diskah/releases/latest/download/diskah-cli-linux-x86_64.tar.gz) |
+| Linux, 64-bit ARM | [diskah-cli-linux-aarch64.tar.gz](https://github.com/abdullahlheab/diskah/releases/latest/download/diskah-cli-linux-aarch64.tar.gz) |
+
+On Linux it needs nothing else and also runs on old systems. This downloads and starts it:
+
+```sh
+curl -L https://github.com/abdullahlheab/diskah/releases/latest/download/diskah-cli-linux-x86_64.tar.gz | tar xz diskah-cli
+./diskah-cli
+```
+
+It opens the current folder, or the one you name, and the line at the bottom says which keys there
+are. With one of these it prints a list instead:
+
+```sh
+diskah-cli --list some/folder         # what is in it, largest first
+diskah-cli --largest some/folder      # the largest files, at any depth
+diskah-cli --types some/folder        # file types by the space they take
+diskah-cli --find "*.mp4" some/folder # files and folders by name
+diskah-cli --duplicates some/folder   # files with the same contents
+```
+
+It prints 20 lines unless you ask for another number, as in `-n 100`. To update it, download it
+again.
+
 ## Good to know
 
-- A scan is kept until you close diskah or scan again, so it does not show what changed since. The
-  start screen says how old each one is.
+- A scan is kept until you close diskah or scan again. The start screen says how old each one is.
+- To compare with later, diskah remembers the names and sizes of everything over 1 MB, about 2 MB for
+  a drive with a million files. That stays on your computer. The settings can turn it off, which also
+  deletes what it has remembered.
+- **Restart as administrator** on the start screen is for Windows. A whole NTFS drive is then read
+  from its own list of files, which takes seconds even the first time, and diskah sees into folders
+  that are otherwise closed. Nothing else needs it.
 - Network drives are only scanned when you click them, since they can be huge and slow.
 - "Hidden by Windows" is the difference between what Windows says is used and what diskah could
   read. Microsoft Store apps and the drive's own file index are measured and listed separately. The
-  rest is restore points and folders that only administrators may read, and diskah cannot tell those
-  apart. The block appears when you scan a whole NTFS drive, and nothing in it can be deleted from
-  diskah.
+  rest is restore points and folders that only administrators may read. As administrator, diskah looks
+  into those folders and lists the restore points on their own. The block appears when you scan a whole
+  NTFS drive, and nothing in it can be deleted from diskah.
 - "Not visible" is the same on macOS and Linux: what is in use minus what diskah could read. It is
   mostly folders of the system and of other people, and on a Mac also snapshots.
-- Windows sometimes lists an old size for a file that has been changed but not opened since. diskah
-  shows what Windows lists, since opening every file to check would be many times slower.
+- Windows only writes down the new size of a file in its folder once the file is closed. diskah
+  therefore asks large files, and those that a program is still writing to, for their size one by
+  one.
 - Links to other folders are shown but not followed, so nothing is counted twice.
 - Sizes are written the way each system does: 1 KB is 1024 bytes on Windows and 1000 on macOS and
   Linux.
@@ -149,11 +218,12 @@ deleted, diskah lists everything, and you can still remove single items from tha
 |---|---|
 | [`crates/diskah-core`](crates/diskah-core) | Scanning, sizes and treemap layout. No interface, and never changes a file. |
 | [`crates/diskah`](crates/diskah) | The app, built with [egui](https://github.com/emilk/egui). What differs between Windows, macOS and Linux is in `src/sys`. |
+| [`crates/diskah-cli`](crates/diskah-cli) | The terminal version, built with [Ratatui](https://ratatui.rs). |
 | [`installer`](installer) | What turns the program into the downloads above, and tests them. |
 
 ```sh
-cargo run --release                                            # the app
-cargo run --release -p diskah-core --example scan some/folder  # just a summary in the terminal
+cargo run --release                            # the app
+cargo run --release -p diskah-cli some/folder  # the terminal version
 cargo test --workspace
 ```
 
