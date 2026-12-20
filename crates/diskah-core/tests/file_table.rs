@@ -7,6 +7,7 @@ use std::ffi::OsStr;
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::Duration;
 
 use diskah_core::{Flags, NodeId, Progress, ROOT, Scan, Tree, format_size, scan};
 
@@ -149,4 +150,9 @@ fn the_file_table_says_the_same_as_the_folders() {
         println!("  {example:?}");
     }
     assert!((wrong + more) * 200 < expected.len(), "too many differences");
+
+    // What going through the folders takes, to compare.
+    let folders = fs::read_dir(&drive).unwrap().map(|entry| entry.unwrap().path());
+    let took = folders.filter_map(|path| scan(&path, &Progress::default()).ok());
+    println!("all folders one by one: {:?}", took.map(|scan| scan.elapsed).sum::<Duration>());
 }

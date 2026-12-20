@@ -14,15 +14,17 @@ use std::{fs, io, ptr, slice};
 
 use windows_sys::Win32::Foundation::{
     ERROR_CALL_NOT_IMPLEMENTED, ERROR_FILE_NOT_FOUND, ERROR_INVALID_FUNCTION, ERROR_INVALID_LEVEL,
-    ERROR_INVALID_PARAMETER, ERROR_NO_MORE_FILES, ERROR_NOT_SUPPORTED, INVALID_HANDLE_VALUE,
+    ERROR_INVALID_PARAMETER, ERROR_NO_MORE_FILES, ERROR_NOT_SUPPORTED, GetLastError,
+    INVALID_HANDLE_VALUE, NO_ERROR,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS,
     FILE_ATTRIBUTE_RECALL_ON_OPEN, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS,
     FILE_FLAG_OPEN_REPARSE_POINT, FILE_ID_BOTH_DIR_INFO, FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES,
     FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_STANDARD_INFO,
-    FileIdBothDirectoryInfo, FileStandardInfo, GetFileInformationByHandleEx, GetVolumeInformationW,
-    GetVolumePathNameW, OPEN_EXISTING,
+    FileIdBothDirectoryInfo, FileStandardInfo, GetCompressedFileSizeW,
+    GetFileInformationByHandleEx, GetVolumeInformationW, GetVolumePathNameW, INVALID_FILE_SIZE,
+    OPEN_EXISTING,
 };
 
 use self::journal::Journal;
@@ -172,20 +174,32 @@ fn still_open(journal: &Journal) -> Option<HashSet<u64>> {
     read.ok().map(|()| open)
 }
 
-/// Windows writes down the size of a file in its folder only once it is closed.
-/// This asks for the real ones where it may matter.
+/// Windows writes down the size of a file in its folder only once it is closed,
+/// and never the space that programs take which it has compressed. This asks for
+/// the real ones where it may matter.
 pub(crate) fn correct(folder: &Folder, volume: &Volume, listing: &mut Listing) {
-    let Some(open) = &volume.open else { return };
+    let is_plain = |entry: &Entry| entry.flags == Flags::default();
     let outdated = |entry: &Entry| {
-        entry.flags == Flags::default() && (entry.size >= LARGE || open.contains(&entry.file_id))
+        let open = volume.open.as_ref().filter(|_| is_plain(entry));
+        open.is_some_and(|open| entry.size >= LARGE || open.contains(&entry.file_id))
     };
-    if !listing.entries.iter().any(outdated) {
+    // Even the smallest files take some space.
+    let packed = |entry: &Entry| is_plain(entry) && entry.allocated == 0 && entry.size > 0;
+    if !listing.entries.iter().any(|entry| outdated(entry) || packed(entry)) {
         return;
     }
-    let sizes: Vec<Option<(u64, u64)>> = listing
-        .iter()
-        .map(|(name, entry)| outdated(entry).then(|| file_size(&folder.join(name)))?)
-        .collect();
+    let real = |name: &OsStr, entry: &Entry| {
+        let (size, allocated) = match outdated(entry) {
+            true => file_size(&folder.join(name))?,
+            false => (entry.size, entry.allocated),
+        };
+        if size == 0 || allocated > 0 || !is_plain(entry) {
+            return Some((size, allocated));
+        }
+        Some((size, packed_size(&folder.join(name)).unwrap_or(0).next_multiple_of(CLUSTER)))
+    };
+    let sizes: Vec<Option<(u64, u64)>> =
+        listing.iter().map(|(name, entry)| real(name, entry)).collect();
     for (entry, size) in listing.entries.iter_mut().zip(sizes) {
         (entry.size, entry.allocated) = size.unwrap_or((entry.size, entry.allocated));
     }
@@ -197,6 +211,21 @@ pub(crate) fn file_size(file: &Folder) -> Option<(u64, u64)> {
         standard_info(&open(file, FILE_READ_ATTRIBUTES, FILE_FLAG_OPEN_REPARSE_POINT).ok()?)?;
     let (size, allocated) = (info.EndOfFile.max(0) as u64, info.AllocationSize.max(0) as u64);
     Some((size, allocated))
+}
+
+/// The space is given out in pieces of this size on nearly all drives.
+const CLUSTER: u64 = 4096;
+
+/// How long the contents of a file are the way they are on the drive.
+fn packed_size(file: &Folder) -> Option<u64> {
+    let (path, mut high) = (file.wide(), 0);
+    // SAFETY: the path is null-terminated and `high` is writable.
+    let low = unsafe { GetCompressedFileSizeW(path.as_ptr(), &mut high) };
+    // SAFETY: no preconditions.
+    if low == INVALID_FILE_SIZE && unsafe { GetLastError() } != NO_ERROR {
+        return None;
+    }
+    Some(u64::from(high) << 32 | u64::from(low))
 }
 
 thread_local! {
@@ -375,6 +404,20 @@ mod tests {
             folder.display_into(&mut shown);
             assert_eq!(shown, Path::new(path));
         }
+    }
+
+    #[test]
+    fn packed_programs_take_what_they_take() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("program");
+        fs::write(&file, "the same words again and again, ".repeat(20_000)).unwrap();
+        let mut compact = std::process::Command::new("compact");
+        let packed = compact.args(["/c", "/exe:xpress4k"]).arg(&file).output().unwrap();
+        assert!(packed.status.success());
+        let scan = crate::scan(dir.path(), &Default::default()).unwrap();
+        let node = scan.tree.node(scan.tree.find(&file).unwrap());
+        assert_eq!(node.size, 640_000);
+        assert!((4096..200_000).contains(&node.allocated), "{}", node.allocated);
     }
 
     #[test]
