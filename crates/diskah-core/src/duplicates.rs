@@ -356,7 +356,7 @@ mod tests {
         let bytes = 5 * 500_000;
         assert_eq!(progress.stage(), Stage::Contents { done: bytes, bytes });
 
-        let holiday = tree.find(&dir.path().join("holiday")).unwrap();
+        let holiday = tree.find(&tree.root_path().join("holiday")).unwrap();
         let found = candidates(&tree, holiday, 1);
         let found = find_duplicates(found, &Comparing::default()).unwrap();
         assert_eq!(found.groups.len(), 1);
