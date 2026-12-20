@@ -48,5 +48,6 @@ expect 'cat.mp4' "$program" --largest "$folder"
 expect 'copy.mp4' "$program" --duplicates "$folder"
 # Windows has nothing that stands in for a terminal.
 if command -v script > /dev/null; then
-  expect 'Largest files' browse
+  # One word, since it skips spaces that are there already.
+  expect 'Contents' browse
 fi

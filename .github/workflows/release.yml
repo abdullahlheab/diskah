@@ -127,6 +127,7 @@ jobs:
     name: Linux (${{ matrix.kind }})
     needs: version
     strategy:
+      fail-fast: false
       matrix:
         # What is built here also runs on all newer systems, but not on older ones.
         include:
