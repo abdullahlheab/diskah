@@ -13,6 +13,8 @@ use eframe::egui::{Event, Key, Theme, UiBuilder, pos2};
 use egui_kittest::Harness;
 use egui_kittest::kittest::Queryable;
 
+use crate::clipboard::fake::Fake;
+use crate::files::Files;
 use crate::history::{self, DAY, History};
 use crate::results::Results;
 use crate::settings::Settings;
@@ -121,7 +123,8 @@ fn results(theme: Theme) -> Harness<'static, Results> {
                 let window = ui.ctx().content_rect();
                 ui.scope_builder(UiBuilder::new().max_rect(window), |ui| {
                     ui.set_clip_rect(window);
-                    results.show(ui, &Settings::default());
+                    let mut files = Files::new(Box::new(Fake::default()));
+                    results.show(ui, &Settings::default(), &mut files);
                 });
             },
             Results::new(scan),

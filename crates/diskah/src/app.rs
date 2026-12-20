@@ -4,6 +4,8 @@ use std::time::Duration;
 use diskah_core::{format_count, format_size};
 use eframe::egui::{self, Align, Layout, RichText, Ui};
 
+use crate::clipboard::Clipboard;
+use crate::files::{Files, serve_text_fields};
 use crate::history::History;
 use crate::home::{self, Home, ListDrives, usage_bar};
 use crate::scans::{Running, Scans, State};
@@ -19,6 +21,7 @@ pub struct App {
     updates: Updates,
     home: Home,
     scans: Scans,
+    files: Files,
     /// Where scans are remembered, if the settings allow it.
     history: Option<History>,
     /// The scan on the screen, or else it is the start screen.
@@ -44,6 +47,7 @@ impl App {
         storage: Option<&dyn eframe::Storage>,
         list_drives: ListDrives,
         history: Option<History>,
+        clipboard: Box<dyn Clipboard>,
         folder: Option<PathBuf>,
     ) -> Self {
         theme::install(ctx);
@@ -57,6 +61,7 @@ impl App {
             updates: Updates::default(),
             home,
             scans: Scans::default(),
+            files: Files::new(clipboard),
             history,
             open: None,
             administrator: Administrator::No,
@@ -132,13 +137,17 @@ impl App {
     }
 
     fn want_administrator(&mut self) {
-        if matches!(self.administrator, Administrator::No) {
+        // It has to close for that.
+        if !self.files.is_busy() && matches!(self.administrator, Administrator::No) {
             self.administrator = Administrator::Wanted;
         }
     }
 
     fn show(&mut self, ui: &mut Ui) {
         let ctx = ui.ctx().clone();
+        serve_text_fields(&ctx);
+        self.files.refresh(&ctx);
+        self.scans.take_in(self.files.take_updates());
         self.scans.pick_up();
         self.leave_failed(&ctx);
         self.finish_restart(&ctx);
@@ -152,18 +161,24 @@ impl App {
                     }
                     None => {}
                 },
-                Some(State::Ready { results, .. }) => match results.show(ui, &self.settings) {
-                    Some(results::Exit::Home) => self.go_home(&ctx, None),
-                    Some(results::Exit::Rescan { everything }) => {
-                        self.scan(&ctx, folder, everything);
+                Some(State::Ready { results, .. }) => {
+                    match results.show(ui, &self.settings, &mut self.files) {
+                        Some(results::Exit::Home) => self.go_home(&ctx, None),
+                        Some(results::Exit::Rescan { everything }) => {
+                            self.scan(&ctx, folder, everything);
+                        }
+                        Some(results::Exit::Administrator) => self.want_administrator(),
+                        Some(results::Exit::OpenSettings) => self.settings_open = true,
+                        None => {}
                     }
-                    Some(results::Exit::Administrator) => self.want_administrator(),
-                    Some(results::Exit::OpenSettings) => self.settings_open = true,
-                    None => {}
-                },
+                }
                 Some(State::Failed(_) | State::Stopped) | None => {}
             }
         } else {
+            // That something worked can be seen where it was put.
+            if let Some((error, true)) = self.files.take_notice() {
+                self.home.complain(error);
+            }
             match self.home.show(ui, &self.settings, &mut self.scans) {
                 Some(home::Action::Open(folder)) => self.open(&ctx, folder),
                 Some(home::Action::OpenSettings) => self.settings_open = true,
@@ -184,13 +199,16 @@ impl App {
                     let history = history.clone();
                     std::thread::spawn(move || history.clear());
                 }
-            } else if let Some(installer) = self.updates.take_installer() {
+            } else if !self.files.is_busy()
+                && let Some(installer) = self.updates.take_installer()
+            {
                 match update::install(&installer) {
                     Ok(()) => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
                     Err(error) => self.updates.fail(error),
                 }
             }
         }
+        self.files.show_dialogs(&ctx);
     }
 }
 
@@ -318,6 +336,8 @@ mod tests {
     use std::io::Write;
     use std::sync::Arc;
 
+    use crate::clipboard::Held;
+    use crate::clipboard::fake::Fake;
     use crate::drives::Drive;
     use egui_kittest::Harness;
     use egui_kittest::kittest::Queryable;
@@ -348,7 +368,14 @@ mod tests {
         let list_drives = Arc::new(move || drives.clone());
         let harness = Harness::builder().with_size([1100.0, 700.0]).build_ui_state(
             |ui, app: &mut App| app.show(ui),
-            App::new(&egui::Context::default(), None, list_drives, history, folder),
+            App::new(
+                &egui::Context::default(),
+                None,
+                list_drives,
+                history,
+                Box::new(Fake::default()),
+                folder,
+            ),
         );
         theme::install(&harness.ctx);
         harness
@@ -453,6 +480,51 @@ mod tests {
             let place = results.place();
             assert!(place.is_at(&folder), "{name}");
         }
+    }
+
+    #[test]
+    fn what_is_moved_to_another_drive_is_moved_in_its_scan_too() {
+        let (_a, first) = drive("First", "one.mp4");
+        let (b, second) = drive("Second", "two.mp4");
+        let mut harness = harness(vec![first.clone(), second.clone()], None);
+        wait(&mut harness, |app| is_ready(app, &first) && is_ready(app, &second));
+        let before = scanned_at(harness.state(), &first);
+        click_card(&harness, &first);
+        harness.run_steps(3);
+        harness.key_press(egui::Key::ArrowDown);
+        harness.run_steps(2);
+        harness.key_press_modifiers(crate::sys::CTRL_HELD, egui::Key::X);
+        harness.run_steps(2);
+        harness.get_by_label("Drives").click();
+        harness.run_steps(3);
+        click_card(&harness, &second);
+        harness.run_steps(3);
+        harness.key_press_modifiers(crate::sys::CTRL_HELD, egui::Key::V);
+        harness.run_steps(2);
+        wait(&mut harness, |app| !app.files.is_busy());
+        assert!(b.path().join("one.mp4").exists());
+        assert_eq!(harness.query_all_by_label("one.mp4").count(), 1);
+
+        harness.get_by_label("Drives").click();
+        harness.run_steps(3);
+        click_card(&harness, &first);
+        harness.run_steps(3);
+        assert_eq!(harness.query_all_by_label("one.mp4").count(), 0);
+        assert_eq!(scanned_at(harness.state(), &first), before, "without scanning it again");
+    }
+
+    #[test]
+    fn the_start_screen_tells_what_could_not_be_pasted() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut harness = harness(Vec::new(), None);
+        harness.run_steps(2);
+        let paths = vec![dir.path().join("gone.txt")];
+        let ctx = harness.ctx.clone();
+        let files = &mut harness.state_mut().files;
+        files.put(Held { paths, cut: false });
+        files.paste(&ctx, dir.path().to_owned());
+        wait(&mut harness, |app| !app.files.is_busy());
+        assert!(harness.query_by_label_contains("Could not copy “gone.txt”").is_some());
     }
 
     #[test]

@@ -125,6 +125,43 @@ impl Kinds {
         Self(kinds)
     }
 
+    /// After what is in `folder` has changed, or something was put into it.
+    pub fn update(&mut self, tree: &Tree, folder: NodeId) {
+        let added = self.0.len() as NodeId..tree.len() as NodeId;
+        self.0.resize(tree.len(), Kind::Other);
+        for id in added.clone().filter(|&id| tree.node(id).is_file()) {
+            self.0[id as usize] = Kind::of(tree.name(id));
+        }
+        for id in added.rev().filter(|&id| tree.node(id).is_dir()) {
+            self.0[id as usize] = Kind::largest(&self.totals(tree, tree.descendants(id)));
+        }
+
+        let mut totals = [0; Kind::ALL.len()];
+        let mut inside = None;
+        for folder in tree.ancestors(folder) {
+            let others = tree.children(folder).filter(|&id| Some(id) != inside);
+            let others = others.flat_map(|id| std::iter::once(id).chain(tree.descendants(id)));
+            let others = self.totals(tree, others);
+            for (total, part) in totals.iter_mut().zip(others) {
+                *total += part;
+            }
+            self.0[folder as usize] = Kind::largest(&totals);
+            inside = Some(folder);
+        }
+    }
+
+    /// Space taken by the files among some items, for each kind.
+    fn totals(&self, tree: &Tree, ids: impl Iterator<Item = NodeId>) -> [u64; Kind::ALL.len()] {
+        let mut totals = [0; Kind::ALL.len()];
+        for id in ids {
+            let node = tree.node(id);
+            if !node.is_dir() {
+                totals[self.of(id) as usize] += node.allocated;
+            }
+        }
+        totals
+    }
+
     pub fn of(&self, id: NodeId) -> Kind {
         self.0[id as usize]
     }
@@ -194,6 +231,30 @@ mod tests {
         assert_eq!(kind("y"), Kind::Archives);
         assert_eq!(kind("c.txt"), Kind::Other);
         assert_eq!(kind("z"), Kind::Other);
+    }
+
+    #[test]
+    fn kinds_follow_when_a_folder_changes() {
+        let mut tree = sample(&[("x/a.mp4", 10), ("x/y/b.zip", 9), ("w/c.mp4", 1)]);
+        let mut kinds = Kinds::new(&tree);
+        let find = |tree: &Tree, name| {
+            let mut ids = (0..tree.len() as NodeId).rev();
+            ids.find(|&id| tree.name(id) == name).unwrap()
+        };
+        let y = find(&tree, "y");
+        tree.replace(y, |_| false, &sample(&[("new/deep/d.exe", 30), ("new/e.zip", 2)]));
+        kinds.update(&tree, y);
+        let expected = Kinds::new(&tree);
+        for id in 0..tree.len() as NodeId {
+            assert_eq!(kinds.of(id), expected.of(id), "{:?}", tree.name(id));
+        }
+        assert_eq!(kinds.of(find(&tree, "deep")), Kind::Apps);
+        assert_eq!(kinds.of(find(&tree, "x")), Kind::Apps);
+        assert_eq!(kinds.of(ROOT), Kind::Apps);
+
+        tree.remove(find(&tree, "new"));
+        kinds.update(&tree, y);
+        assert_eq!(kinds.of(find(&tree, "x")), Kind::Media);
     }
 
     #[test]

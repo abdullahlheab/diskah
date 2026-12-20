@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
-use diskah_core::{Progress, ScanError, scan};
+use diskah_core::{Contents, Progress, ScanError, scan};
 use eframe::egui;
 
 use crate::drives::{self, Drive};
@@ -44,6 +44,8 @@ pub struct Running {
     pub progress: Arc<Progress>,
     /// Space in use, known in advance only for whole drives.
     expected: Option<u64>,
+    /// What has changed since it was started, which it may have missed.
+    changes: Vec<Arc<Contents>>,
     task: Task<Result<(Box<Results>, hidden::Measured), ScanError>>,
 }
 
@@ -96,7 +98,7 @@ impl Running {
                 Ok((Box::new(results), measured))
             }
         });
-        Self { progress, expected, task }
+        Self { progress, expected, changes: Vec::new(), task }
     }
 
     /// How much is done, from 0 to 1.
@@ -183,13 +185,28 @@ impl Scans {
         self.entries.iter().any(|entry| matches!(entry.state, State::Running(_)))
     }
 
+    /// Brings all scans up to date with what folders contain by now.
+    pub fn take_in(&mut self, changes: Vec<Contents>) {
+        for now in changes.into_iter().map(Arc::new) {
+            for entry in &mut self.entries {
+                match &mut entry.state {
+                    State::Running(running) => running.changes.push(now.clone()),
+                    State::Ready { results, .. } => results.take_in(now.clone()),
+                    State::Stopped | State::Failed(_) => {}
+                }
+            }
+        }
+    }
+
     /// Takes in the scans that have finished.
     pub fn pick_up(&mut self) {
         for entry in &mut self.entries {
-            let State::Running(running) = &entry.state else { continue };
+            let State::Running(running) = &mut entry.state else { continue };
             let Some(result) = running.task.poll() else { continue };
+            let changes = std::mem::take(&mut running.changes);
             entry.state = match result {
-                Ok((results, measured)) => {
+                Ok((mut results, measured)) => {
+                    changes.into_iter().for_each(|now| results.take_in(now));
                     State::Ready { results, measured, since: Instant::now() }
                 }
                 Err(ScanError::Cancelled) => State::Stopped,

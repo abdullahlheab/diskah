@@ -74,7 +74,7 @@ pub fn dialog(ctx: &egui::Context, settings: &mut Settings, updates: &mut Update
 fn sections(ui: &mut Ui, settings: &mut Settings, updates: &mut Updates) {
     section(ui, "Deleting files");
     let deleting = &mut settings.deleting;
-    choice(ui, deleting, Deleting::Off, "Off", "Only look. Nothing can be deleted from here.");
+    choice(ui, deleting, Deleting::Off, "Off", "Nothing can be deleted from here.");
     choice(
         ui,
         deleting,

@@ -28,21 +28,30 @@ impl Owner {
         // SAFETY: no arguments, no preconditions.
         Self(unsafe { GetActiveWindow() }.0 as isize)
     }
+
+    /// None if the app had no active window.
+    pub fn window(self) -> Option<HWND> {
+        (self.0 != 0).then_some(HWND(self.0 as *mut _))
+    }
+}
+
+/// Runs `work` with COM, which the shell needs. Must be on a thread of our own,
+/// and all interfaces must be released when `work` returns.
+pub fn with_com<T>(work: impl FnOnce() -> windows::core::Result<T>) -> windows::core::Result<T> {
+    // SAFETY: balanced with `CoUninitialize`.
+    unsafe {
+        CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE).ok()?;
+        let result = work();
+        CoUninitialize();
+        result
+    }
 }
 
 /// Recycles all paths that have no error yet, in one go, so that Windows shows
 /// one progress window and undoes them together.
 pub fn recycle(paths: &[PathBuf], results: &mut [Result<(), String>], owner: Owner) {
-    // SAFETY: balanced with `CoUninitialize`, on a thread of our own.
-    let ended = unsafe {
-        CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE).ok().and_then(
-            |()| {
-                let ended = run_recycling(paths, results, owner);
-                CoUninitialize();
-                ended
-            },
-        )
-    };
+    // SAFETY: that is what it is for.
+    let ended = with_com(|| unsafe { run_recycling(paths, results, owner) });
     // That is about the whole operation, which may have stopped halfway.
     let error = match ended {
         Ok(false) => return,
@@ -68,8 +77,8 @@ unsafe fn run_recycling(
     // SAFETY: the caller has initialised COM.
     unsafe {
         let operation: IFileOperation = CoCreateInstance(&FileOperation, None, CLSCTX_ALL)?;
-        if owner.0 != 0 {
-            operation.SetOwnerWindow(HWND(owner.0 as *mut _))?;
+        if let Some(window) = owner.window() {
+            operation.SetOwnerWindow(window)?;
         }
         // Confirmation already happened. But if an item cannot go to the bin
         // (too big, or a drive without one), Windows would silently erase it,

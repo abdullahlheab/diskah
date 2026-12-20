@@ -1,5 +1,6 @@
 //! Deleting files and folders. Together with `sys::delete`, which knows the
-//! Recycle Bin or Trash, the only code in diskah that touches the user's files.
+//! Recycle Bin or Trash, and with what `paste` uses to copy and move, the only
+//! code in diskah that touches the user's files.
 
 use std::path::{Path, PathBuf};
 use std::{fs, io};
@@ -46,7 +47,8 @@ pub fn is_gone(path: &Path) -> bool {
     fs::symlink_metadata(path).is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
 }
 
-fn remove(path: &Path) -> io::Result<()> {
+/// Permanently, without any of the checks in [`delete`].
+pub fn remove(path: &Path) -> io::Result<()> {
     if fs::symlink_metadata(path)?.is_dir() {
         fs::remove_dir_all(path)
     } else {

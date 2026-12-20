@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet};
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
@@ -107,6 +108,63 @@ pub struct Memory {
     shared: HashMap<NodeId, u64>,
 }
 
+impl Scan {
+    /// Takes in what a folder contains by now. Ids stay the same. Returns the
+    /// folder, or None if it is not part of this scan.
+    pub fn update(&mut self, now: &Contents) -> Option<NodeId> {
+        let folder = self.tree.find(&now.folder)?;
+        let flags = self.tree.node(folder).flags;
+        if !flags.contains(Flags::DIR) || flags.contains(Flags::LINK) {
+            return None;
+        }
+        let is_outdated = |name: &OsStr| now.names.contains(&without_case(name));
+        let shift = self.tree.replace(folder, is_outdated, &now.tree);
+        self.unreadable.extend(now.unreadable.iter().map(|id| id + shift));
+        self.folder_lists += now.folder_lists;
+        Some(folder)
+    }
+}
+
+/// What a folder contains under some names, for [`Scan::update`].
+#[derive(Debug)]
+pub struct Contents {
+    folder: PathBuf,
+    /// [Without case](without_case).
+    names: HashSet<String>,
+    /// Only what is still there.
+    tree: Tree,
+    unreadable: Vec<NodeId>,
+    folder_lists: u64,
+}
+
+impl Contents {
+    /// Reads everything in `folder` that has one of these names, in upper or
+    /// lower case. Names that are not there (any more) are fine.
+    pub fn read(folder: &Path, names: &[OsString], progress: &Progress) -> Result<Self, ScanError> {
+        let names: HashSet<String> = names.iter().map(|name| without_case(name)).collect();
+        let folder =
+            sys::absolute(folder).map_err(|error| ScanError::Root(folder.to_owned(), error))?;
+        let start = vec![(ROOT, sys::Folder::root(&folder))];
+        let found = walk(Tree::new(folder.clone()), start, None, Some(&names), progress)?;
+        if let Some(error) = found.root_error {
+            return Err(ScanError::Root(folder, error));
+        }
+        Ok(Self {
+            folder,
+            names,
+            tree: found.tree,
+            // The folder itself is none of those that were asked for.
+            unreadable: found.unreadable.into_iter().filter(|&id| id != ROOT).collect(),
+            folder_lists: found.lists.iter().filter(|(id, _)| **id != ROOT).map(|(_, l)| l).sum(),
+        })
+    }
+}
+
+/// Names for which this is the same may be the same for a drive.
+fn without_case(name: &OsStr) -> String {
+    name.to_string_lossy().to_lowercase()
+}
+
 #[cfg(feature = "test-support")]
 impl Scan {
     pub fn of(tree: Tree) -> Self {
@@ -143,6 +201,8 @@ struct Walk<'a> {
     volume: sys::Volume,
     progress: &'a Progress,
     known: Option<Known<'a>>,
+    /// What to look at in the top folder, [without case](without_case).
+    only: Option<&'a HashSet<String>>,
     found: Mutex<Found>,
 }
 
@@ -188,7 +248,8 @@ impl<'a> Known<'a> {
     /// Whether the folder is still the same. Fills in what is in it if so.
     fn list(&self, id: u64, out: &mut Listing) -> bool {
         let Some(&folder) = self.folders.get(&id) else { return false };
-        if id == 0 || self.changed.contains(&id) {
+        // Nothing is remembered about what was added later on.
+        if id == 0 || self.changed.contains(&id) || self.tree.has_grown(folder) {
             return false;
         }
         out.own_size = self.memory.lists.get(&folder).copied().unwrap_or(0);
@@ -262,7 +323,7 @@ fn scan_folders(
     let folder = sys::Folder::root(&root);
     // What changes during the scan may or may not be in it.
     let then = sys::now(&folder);
-    let found = walk(Tree::new(root.clone()), vec![(ROOT, folder)], known, progress)?;
+    let found = walk(Tree::new(root.clone()), vec![(ROOT, folder)], known, None, progress)?;
     if let Some(error) = found.root_error {
         return Err(ScanError::Root(root, error));
     }
@@ -301,21 +362,23 @@ pub fn measure(folders: &[PathBuf], progress: &Progress) -> Result<Vec<u64>, Sca
     }
     let first = tree.append(ROOT, &listing);
     let start = (first..).zip(folders.iter().map(|folder| sys::Folder::root(folder))).collect();
-    let tree = walk(tree, start, None, progress)?.tree;
+    let tree = walk(tree, start, None, None, progress)?.tree;
     Ok(tree.children(ROOT).map(|id| tree.node(id).allocated).collect())
 }
 
-/// Fills in everything below the given folders, which are already in `tree`.
+/// Fills in everything below the given folders, which are already in `tree`. If
+/// not everything in the top folder is wanted, `only` says what is.
 fn walk(
     tree: Tree,
     start: Vec<(NodeId, sys::Folder)>,
     known: Option<Known<'_>>,
+    only: Option<&HashSet<String>>,
     progress: &Progress,
 ) -> Result<Found, ScanError> {
     let mut found = Found { ids: vec![0; tree.len()], tree, ..Found::default() };
     let Some((_, folder)) = start.first() else { return Ok(found) };
     let volume = sys::Volume::of(folder);
-    let walk = Walk { volume, progress, known, found: Mutex::new(found) };
+    let walk = Walk { volume, progress, known, only, found: Mutex::new(found) };
 
     let threads = thread::available_parallelism().map_or(4, |n| n.get()).min(MAX_THREADS);
     let pool = rayon::ThreadPoolBuilder::new()
@@ -373,6 +436,9 @@ fn visit<'s>(scope: &Scope<'s>, walk: &'s Walk<'_>, folder: sys::Folder, id: Nod
     let mut listing = Listing::default();
     let is_known = walk.known.as_ref().is_some_and(|known| known.list(file_id, &mut listing));
     let result = if is_known { Ok(()) } else { sys::list(&folder, &walk.volume, &mut listing) };
+    if let Some(only) = walk.only.filter(|_| id == ROOT) {
+        listing.retain(|name| only.contains(&without_case(name)));
+    }
     sys::correct(&folder, &walk.volume, &mut listing);
 
     let (mut files, mut allocated) = (0, 0);

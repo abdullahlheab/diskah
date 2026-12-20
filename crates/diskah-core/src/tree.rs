@@ -38,6 +38,8 @@ impl Flags {
     /// Stands for used space that is no file or folder anyone could open. Its
     /// path leads nowhere. See [`Tree::add_hidden`].
     pub const HIDDEN: Flags = Flags(1 << 6);
+    /// Folder with more children than those next to each other.
+    const GROWN: Flags = Flags(1 << 7);
 
     pub const fn contains(self, other: Flags) -> bool {
         self.0 & other.0 == other.0
@@ -126,6 +128,18 @@ impl Listing {
         self.entries.push(entry);
     }
 
+    /// Leaves out what has a name that is not wanted.
+    pub fn retain(&mut self, is_wanted: impl Fn(&OsStr) -> bool) {
+        let wanted: Vec<bool> = self.iter().map(|(name, _)| is_wanted(name)).collect();
+        let mut names = Vec::new();
+        for ((name, _), _) in self.iter().zip(&wanted).filter(|(_, wanted)| **wanted) {
+            names.extend_from_slice(name.as_encoded_bytes());
+        }
+        self.names = names;
+        let mut wanted = wanted.into_iter();
+        self.entries.retain(|_| wanted.next() == Some(true));
+    }
+
     /// Entries paired with their names, in order.
     pub fn iter(&self) -> impl Iterator<Item = (&OsStr, &Entry)> {
         let mut start = 0;
@@ -155,15 +169,16 @@ pub enum HiddenSpace {
 
 /// A scanned folder and everything below it.
 ///
-/// Nodes live in one flat array. A folder's children are contiguous and always
-/// come after the folder itself, so totals are a single backwards pass.
+/// Nodes live in one flat array. A folder's children always come after the folder
+/// itself, so totals are a single backwards pass, and are contiguous except for
+/// those that were added after the scan. Ids never change.
 #[derive(Clone, Debug)]
 pub struct Tree {
     root_path: PathBuf,
     nodes: Vec<Node>,
     names: Vec<u8>,
-    /// One more child of the root, added after all others.
-    hidden: Option<NodeId>,
+    /// More children of [grown](Flags::GROWN) folders, added after all others.
+    added: HashMap<NodeId, Vec<NodeId>>,
 }
 
 impl Default for Tree {
@@ -186,7 +201,7 @@ impl Tree {
             name_len: 0,
             flags: Flags::DIR,
         };
-        Self { root_path, nodes: vec![root], names: Vec::new(), hidden: None }
+        Self { root_path, nodes: vec![root], names: Vec::new(), added: HashMap::new() }
     }
 
     /// Adds a folder's contents and returns the id of the first child.
@@ -273,14 +288,71 @@ impl Tree {
     /// # Panics
     /// If called twice.
     pub fn add_hidden(&mut self, hidden: &Hidden) {
-        assert!(self.hidden.is_none(), "hidden space was already added");
+        let is_new = !self.children(ROOT).any(|id| self.node(id).is_hidden());
+        assert!(is_new, "hidden space was already added");
         // `append` would make it the root's only child.
         let Node { first_child, child_count, .. } = *self.node(ROOT);
         let id = self.append_hidden(ROOT, std::slice::from_ref(hidden));
         let root = &mut self.nodes[ROOT as usize];
         (root.first_child, root.child_count) = (first_child, child_count);
-        self.hidden = Some(id);
+        self.grow(ROOT, [id]);
         self.add_up_from(id as usize);
+    }
+
+    fn grow(&mut self, folder: NodeId, children: impl IntoIterator<Item = NodeId>) {
+        self.flag(folder, Flags::GROWN);
+        self.added.entry(folder).or_default().extend(children);
+    }
+
+    /// Whether the folder has other children than those the scan found in it.
+    pub(crate) fn has_grown(&self, folder: NodeId) -> bool {
+        self.node(folder).flags.contains(Flags::GROWN)
+    }
+
+    /// Puts what is in the top folder of `other` into `folder`, in place of the
+    /// children for which `is_outdated`. Returns how much higher the ids are here
+    /// than in `other`.
+    pub(crate) fn replace(
+        &mut self,
+        folder: NodeId,
+        is_outdated: impl Fn(&OsStr) -> bool,
+        other: &Tree,
+    ) -> NodeId {
+        let outdated: Vec<NodeId> = self
+            .children(folder)
+            .filter(|&id| !self.node(id).is_hidden() && is_outdated(self.name(id)))
+            .collect();
+        for id in outdated {
+            self.remove(id);
+        }
+        if let Some(added) = self.added.get_mut(&folder) {
+            added.retain(|&id| !self.nodes[id as usize].flags.contains(Flags::REMOVED));
+        }
+
+        // Its top folder stays behind.
+        let shift = index(self.nodes.len()) - 1;
+        let names = index(self.names.len());
+        self.names.extend_from_slice(&other.names);
+        index(self.names.len());
+        index(self.nodes.len() + other.nodes.len());
+        self.nodes.extend(other.nodes[1..].iter().map(|node| Node {
+            parent: if node.parent == ROOT { folder } else { node.parent + shift },
+            first_child: node.first_child + shift,
+            name_start: node.name_start + names,
+            ..*node
+        }));
+        self.grow(folder, other.children(ROOT).map(|id| id + shift));
+
+        let Node { size, allocated, files, modified, .. } = *other.node(ROOT);
+        let enclosing: Vec<NodeId> = self.ancestors(folder).collect();
+        for folder in enclosing {
+            let folder = &mut self.nodes[folder as usize];
+            folder.size += size;
+            folder.allocated += allocated;
+            folder.files += files;
+            folder.modified = folder.modified.max(modified);
+        }
+        shift
     }
 
     fn append_hidden(&mut self, parent: NodeId, items: &[Hidden]) -> NodeId {
@@ -342,9 +414,13 @@ impl Tree {
     pub fn find(&self, path: &Path) -> Option<NodeId> {
         let below = path.strip_prefix(&self.root_path).ok()?;
         below.components().try_fold(ROOT, |folder, name| {
-            self.children(folder).find(|&id| {
-                !self.node(id).is_hidden() && self.name(id).eq_ignore_ascii_case(name.as_os_str())
-            })
+            let name = name.as_os_str();
+            let find = |is_it: &dyn Fn(&OsStr) -> bool| {
+                let mut children = self.children(folder);
+                children.find(|&id| !self.node(id).is_hidden() && is_it(self.name(id)))
+            };
+            // Some drives tell them apart.
+            find(&|other| other == name).or_else(|| find(&|other| other.eq_ignore_ascii_case(name)))
         })
     }
 
@@ -364,8 +440,9 @@ impl Tree {
 
     pub fn children(&self, id: NodeId) -> impl Iterator<Item = NodeId> + '_ {
         let node = self.node(id);
+        let added = self.has_grown(id).then(|| self.added.get(&id)).flatten();
         (node.first_child..node.first_child + node.child_count)
-            .chain(self.hidden.filter(|_| id == ROOT))
+            .chain(added.into_iter().flatten().copied())
             .filter(|&id| !self.node(id).flags.contains(Flags::REMOVED))
     }
 
@@ -552,6 +629,49 @@ pub(crate) mod tests {
 
         tree.remove(find(&tree, "x"));
         assert_eq!(tree.node(ROOT).allocated, 3101);
+    }
+
+    #[test]
+    fn contents_of_another_tree_can_be_put_into_a_folder() {
+        let mut tree = sample(&[("a", 1), ("x/b", 10), ("x/y/c", 100), ("z/d", 1000)]);
+        let (x, c) = (find(&tree, "x"), find(&tree, "x/y/c"));
+        let mut other = sample(&[("B", 20), ("new/deep/e", 5), ("new/f", 6)]);
+        other.set_modified(find(&other, "new/f"), 77);
+        let shift = tree.replace(x, |name| name == "b", &other);
+
+        let names = |tree: &Tree, id| -> Vec<_> {
+            tree.children(id).map(|id| tree.name(id).to_owned()).collect()
+        };
+        assert_eq!(names(&tree, x), ["y", "B", "new"]);
+        assert_eq!(find(&tree, "x/new/deep/e"), find(&other, "new/deep/e") + shift);
+        let expected = Path::new("root").join("x").join("new").join("deep").join("e");
+        assert_eq!(tree.path(find(&tree, "x/new/deep/e")), expected);
+        assert_eq!(tree.find(&expected), Some(find(&tree, "x/new/deep/e")));
+        assert_eq!((tree.node(x).size, tree.node(x).files), (131, 4));
+        assert_eq!((tree.node(ROOT).size, tree.node(ROOT).files), (1132, 6));
+        assert_eq!(tree.node(ROOT).modified, 77);
+        assert_eq!(find(&tree, "x/y/c"), c, "ids must stay the same");
+
+        // Into something that was itself added, and over that once more.
+        let new = find(&tree, "x/new");
+        tree.replace(new, |_| false, &sample(&[("g", 1000)]));
+        assert_eq!(names(&tree, new), ["f", "deep", "g"]);
+        tree.replace(x, |name| name == "new", &sample(&[("new", 3)]));
+        assert_eq!(names(&tree, x), ["y", "B", "new"]);
+        assert_eq!((tree.node(x).size, tree.node(x).files), (123, 3));
+        assert_eq!(tree.node(ROOT).size, 1124);
+        assert_eq!(tree.descendants(ROOT).count(), 8);
+
+        tree.replace(x, |_| true, &sample(&[]));
+        assert_eq!((tree.children(x).count(), tree.node(x).size), (0, 0));
+        assert_eq!(tree.node(ROOT).size, 1001);
+    }
+
+    #[test]
+    fn names_that_differ_only_in_case_are_told_apart() {
+        let tree = sample(&[("b", 1), ("B", 2)]);
+        let size = |name: &str| tree.node(tree.find(&Path::new("root").join(name)).unwrap()).size;
+        assert_eq!((size("b"), size("B")), (1, 2));
     }
 
     #[test]

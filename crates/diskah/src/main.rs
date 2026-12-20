@@ -2,10 +2,15 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod app;
+mod clipboard;
+#[cfg(any(unix, test))]
+mod copying;
 mod delete;
 mod drives;
+mod files;
 mod history;
 mod home;
+mod paste;
 mod picked;
 mod results;
 mod scans;
@@ -45,13 +50,16 @@ fn main() -> eframe::Result {
             .with_icon(icon)
             .with_inner_size([1180.0, 760.0])
             .with_min_inner_size([720.0, 460.0]),
+        // These keys are about files, unless a text field is being used.
+        clipboard_shortcuts: false,
         ..Default::default()
     };
     eframe::run_native(
         "diskah",
         options,
         Box::new(|cc| {
-            let app = app::App::new(&cc.egui_ctx, cc.storage, drives, history, folder);
+            let clipboard = Box::new(sys::clipboard::System::default());
+            let app = app::App::new(&cc.egui_ctx, cc.storage, drives, history, clipboard, folder);
             Ok(Box::new(app))
         }),
     )

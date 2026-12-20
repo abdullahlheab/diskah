@@ -963,6 +963,7 @@ dependencies = [
 name = "diskah"
 version = "0.3.0"
 dependencies = [
+ "arboard",
  "diskah-core",
  "eframe",
  "egui_extras",

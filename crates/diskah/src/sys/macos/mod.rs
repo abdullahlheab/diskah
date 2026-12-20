@@ -3,10 +3,11 @@
 pub mod delete;
 pub mod drives;
 pub mod hidden;
+pub mod paste;
 pub mod shell;
 pub mod update;
 
-pub use crate::sys::unix::admin;
+pub use crate::sys::unix::{admin, clipboard};
 
 use std::path::PathBuf;
 

@@ -28,8 +28,11 @@ windows = { version = "0.62", features = [
     "Win32_Security",
     "Win32_Storage_FileSystem",
     "Win32_System_Com",
+    "Win32_System_DataExchange",
     "Win32_System_IO",
     "Win32_System_Ioctl",
+    "Win32_System_Memory",
+    "Win32_System_Ole",
     "Win32_System_Registry",
     "Win32_System_Threading",
     "Win32_UI_Input_KeyboardAndMouse",
@@ -39,10 +42,12 @@ windows = { version = "0.62", features = [
 ] }
 
 [target.'cfg(unix)'.dependencies]
+arboard = { version = "3.7", default-features = false }
 libc = "0.2"
 ureq = { version = "3.6", default-features = false, features = ["rustls", "platform-verifier"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
+arboard = { version = "3.7", default-features = false, features = ["wayland-data-control"] }
 zbus = { version = "5", default-features = false, features = ["async-io", "blocking-api"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
@@ -61,3 +66,9 @@ winresource = "0.1"
 diskah-core = { workspace = true, features = ["test-support"] }
 egui_kittest = { version = "0.38", features = ["wgpu"] }
 tempfile = "3.27"
+
+[target.'cfg(windows)'.dev-dependencies]
+windows = { version = "0.62", features = [
+    "Win32_Graphics_Gdi",
+    "Win32_System_StationsAndDesktops",
+] }

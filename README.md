@@ -34,6 +34,8 @@ colour says what kind of file it is.
   block splits up into single files, each still in its place.
 - **Clean up in one go.** Press Ctrl once and every click adds a file or folder to the selection.
   Then move it all to the Recycle Bin or Trash together.
+- **Copy, cut and paste.** Move files to where there is room without leaving diskah, or to and from
+  Explorer, Finder and other file managers. The map follows along without another scan.
 - **Careful deleting.** To the Recycle Bin or Trash by default. The settings can turn deleting off,
   or add permanent deletion. The system itself, whole drives and your user folder are always
   refused.
@@ -116,12 +118,15 @@ On a Mac, use <kbd>Cmd</kbd> wherever it says <kbd>Ctrl</kbd> here.
 |---|---|
 | Click | Select |
 | Double-click, <kbd>Enter</kbd> | Look inside a folder, or go to the folder a file is in |
-| Right-click | Open, show in Explorer or Finder, copy path, delete |
+| Right-click | Open, show in Explorer or Finder, copy path, copy, cut, paste, delete |
 | <kbd>Ctrl</kbd>+<kbd>F</kbd> | Search. <kbd>Esc</kbd> ends it |
 | Click the title of a column | Sort by it. Click again to turn the order around |
 | <kbd>Ctrl</kbd> | Press once to select several: from then on, every click adds |
 | <kbd>Ctrl</kbd>+click | Add to the selection, or take out what is already selected |
 | <kbd>Ctrl</kbd>+<kbd>Z</kbd> | Undo the last change to the selection |
+| <kbd>Ctrl</kbd>+<kbd>C</kbd>, <kbd>Ctrl</kbd>+<kbd>X</kbd> | Copy or cut what is selected |
+| <kbd>Ctrl</kbd>+<kbd>V</kbd> | Paste into the folder you are in |
+| <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>C</kbd> | Copy the path as text |
 | Mouse wheel, <kbd>+</kbd> <kbd>-</kbd> | Zoom the map |
 | Drag | Move around when zoomed in |
 | <kbd>0</kbd> | Show the whole map again |
@@ -136,10 +141,17 @@ extends it to the whole scan. Capitals make no difference, and several words can
 too small to have its own rectangle, the block of small files it is in lights up instead.
 
 While several items are selected, the bar at the bottom shows how many there are and how much space
-they take, next to the button that moves them all to the bin. A plain click never takes
-anything out, not even a second click on the same item. Hold <kbd>Ctrl</kbd> and click an item to
-take it out, and press <kbd>Ctrl</kbd>+<kbd>Z</kbd> if that was a mistake. Before anything is
-deleted, diskah lists everything, and you can still remove single items from that list.
+they take, next to the buttons that copy them, cut them or move them all to the bin. A plain click
+never takes anything out, not even a second click on the same item. Hold <kbd>Ctrl</kbd> and click
+an item to take it out, and press <kbd>Ctrl</kbd>+<kbd>Z</kbd> if that was a mistake. Before
+anything is deleted, diskah lists everything, and you can still remove single items from that list.
+
+What you have copied or cut waits in the bar at the bottom. Open the folder that it is for and press
+**Paste**, or right-click a folder to paste into it without opening it. <kbd>Esc</kbd> calls it off.
+Nothing moves before you paste, and files that were cut can go to another drive as well: each one
+only leaves its old place when it is complete in the new one. If a name is already taken, you are
+asked whether to replace what is there, keep both or skip it. On Windows, that question and the
+progress come from Windows itself.
 
 **Changes** compares with an earlier scan, the one closest to a month ago unless you pick another.
 There is nothing to compare with after the very first scan, so it starts to be useful after a while.
@@ -210,7 +222,9 @@ again.
   Linux.
 - It only uses the internet when you press **Check for updates**, to ask GitHub for the newest
   version. Nothing about you or your files is sent.
-- It never causes OneDrive or iCloud to download anything.
+- Scanning never causes OneDrive or iCloud to download anything. Copying a file that is only there
+  does, as it would in Explorer or Finder.
+- The system itself and your user folder can be copied but never moved.
 
 ## The code
 

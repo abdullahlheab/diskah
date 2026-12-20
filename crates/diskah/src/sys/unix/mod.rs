@@ -1,8 +1,10 @@
 //! What macOS and Linux have in common.
 
 pub mod admin;
+pub mod clipboard;
 pub mod delete;
 pub mod hidden;
+pub mod paste;
 pub mod update;
 
 use std::ffi::CString;

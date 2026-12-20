@@ -3,12 +3,14 @@ mod duplicates;
 
 use std::cmp::Reverse;
 use std::collections::HashSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use diskah_core::treemap::{Content, View};
 use diskah_core::{
-    Flags, Found, Kind, KindTotal, Kinds, Metric, NodeId, Progress, ROOT, Scan, ScanError, Sort,
-    SortBy, format_count, format_date, format_size, rescan, totals_by_extension,
+    Contents, Flags, Found, Kind, KindTotal, Kinds, Metric, NodeId, Progress, ROOT, Scan,
+    ScanError, Sort, SortBy, Tree, format_count, format_date, format_size, rescan,
+    totals_by_extension,
 };
 use eframe::egui::{
     self, Align, Color32, Key, Label, Layout, Modifiers, Panel, Response, RichText, ScrollArea,
@@ -17,8 +19,11 @@ use eframe::egui::{
 use egui_extras::Column;
 
 use crate::app::top_bar;
+use crate::clipboard::Held;
 use crate::delete::{self, Method, Owner};
 use crate::drives;
+use crate::files::{self, Files};
+use crate::paste;
 use crate::picked::{Added, CtrlTap, Keys, Picked, Undone};
 use crate::search::{Search, Typed};
 use crate::settings::{Deleting, Settings};
@@ -68,6 +73,12 @@ enum Action {
     Open(NodeId),
     Reveal(NodeId),
     CopyPath(NodeId),
+    Copy(Vec<NodeId>),
+    Cut(Vec<NodeId>),
+    /// Into this folder.
+    Paste(NodeId),
+    /// Forget what was copied or cut.
+    GiveUp,
     AskToDelete(Vec<NodeId>, Method),
     /// What the question was about.
     Delete,
@@ -161,6 +172,8 @@ pub struct Results {
     treemap: Treemap,
     question: Option<Question>,
     running: Option<Running>,
+    /// What folders contain by now, to be taken in.
+    changes: Vec<Arc<Contents>>,
     notice: Option<(String, bool)>,
 }
 
@@ -238,6 +251,7 @@ impl Results {
             treemap: Treemap::default(),
             question: None,
             running: None,
+            changes: Vec::new(),
             notice: None,
         }
     }
@@ -271,9 +285,7 @@ impl Results {
     /// Shows `place`, or else the closest there still is.
     pub fn go_to(&mut self, place: Place) {
         let tree = &self.scan.tree;
-        let is_folder = |&id: &NodeId| tree.node(id).is_dir();
-        let mut folders = place.folder.ancestors();
-        self.folder = folders.find_map(|path| tree.find(path).filter(is_folder)).unwrap_or(ROOT);
+        self.folder = closest_folder(tree, &place.folder);
         self.selected = place.selected.and_then(|path| tree.find(&path)).filter(|&id| id != ROOT);
         self.scroll_to = self.selected;
         self.highlight = place.highlight;
@@ -292,8 +304,18 @@ impl Results {
         self.scan.tree.node(ROOT).files.into()
     }
 
-    pub fn show(&mut self, ui: &mut Ui, settings: &Settings) -> Option<Exit> {
+    /// Brings the scan up to date with what a folder contains by now, as soon
+    /// as it is shown.
+    pub fn take_in(&mut self, now: Arc<Contents>) {
+        self.changes.push(now);
+    }
+
+    pub fn show(&mut self, ui: &mut Ui, settings: &Settings, files: &mut Files) -> Option<Exit> {
         self.finish_deletion();
+        self.take_in_changes();
+        if let Some(notice) = files.take_notice() {
+            self.notice = Some(notice);
+        }
         self.refresh_lists(settings.metric);
 
         let keys = ui.input(|i| self.ctrl.update(i));
@@ -306,17 +328,17 @@ impl Results {
                 actions.extend((0..keys.undo).map(|_| Action::Undo));
             }
         } else {
-            self.keyboard(ui, settings, keys, &mut actions);
+            self.keyboard(ui, settings, files, keys, &mut actions);
         }
         self.navigation(ui, settings, &mut actions);
-        self.bottom_bar(ui, settings, &mut actions);
-        self.table_panel(ui, settings, &mut actions);
+        self.bottom_bar(ui, settings, files, &mut actions);
+        self.table_panel(ui, settings, files, &mut actions);
         self.treemap_panel(ui, settings, &mut actions);
         self.deletion_dialog(ui, settings, &mut actions);
 
         let mut exit = None;
         for action in actions {
-            exit = self.perform(ui.ctx(), settings, action).or(exit);
+            exit = self.perform(ui.ctx(), settings, files, action).or(exit);
         }
         exit
     }
@@ -325,6 +347,7 @@ impl Results {
         &mut self,
         ctx: &egui::Context,
         settings: &Settings,
+        files: &mut Files,
         action: Action,
     ) -> Option<Exit> {
         let tree = &self.scan.tree;
@@ -333,7 +356,7 @@ impl Results {
                 (self.selected, self.chosen) = (Some(id), true);
                 self.notice = None;
             }
-            Action::Pick(id) => self.pick(settings, id),
+            Action::Pick(id) => self.pick(id),
             Action::PickExtras(kept) => self.pick_extras(settings, kept),
             Action::TakeOut(id) => {
                 let text = format!("Took “{}” out. {CTRL}+Z puts it back.", self.name(id));
@@ -365,7 +388,7 @@ impl Results {
                     self.picked.was_double_click(id);
                     self.notice = None;
                 }
-                return self.perform(ctx, settings, Action::Enter(id));
+                return self.perform(ctx, settings, files, Action::Enter(id));
             }
             Action::Enter(id) => {
                 let folder = if tree.node(id).is_dir() { id } else { tree.node(id).parent };
@@ -397,6 +420,19 @@ impl Results {
             Action::Open(id) => self.report(shell::open(&tree.path(id))),
             Action::Reveal(id) => self.report(shell::reveal(&tree.path(id))),
             Action::CopyPath(id) => ctx.copy_text(tree.path(id).display().to_string()),
+            Action::Copy(items) => self.put(files, &items, false),
+            Action::Cut(items) => self.put(files, &items, true),
+            Action::Paste(folder) => {
+                self.notice = None;
+                match self.not_a_file(folder).filter(|_| folder != ROOT) {
+                    Some(reason) => self.complain(reason.to_owned()),
+                    None => files.paste(ctx, tree.path(folder)),
+                }
+            }
+            Action::GiveUp => {
+                files.give_up();
+                self.notice = None;
+            }
             Action::AskToDelete(items, method) => {
                 self.notice = None;
                 let list = items.len() > 1;
@@ -470,14 +506,32 @@ impl Results {
         self.scan.tree.name(id).to_string_lossy().into_owned()
     }
 
-    /// Makes every click add to the selection, starting with what is selected.
-    fn start_picking(&mut self, settings: &Settings) {
-        if settings.deleting == Deleting::Off {
-            let text = "Selecting several items is for deleting them, which is turned off in the \
-                        settings.";
-            self.notice = Some((text.to_owned(), false));
+    /// Copies or cuts all of these, or none if one of them cannot be.
+    fn put(&mut self, files: &mut Files, items: &[NodeId], cut: bool) {
+        if items.is_empty() {
             return;
         }
+        for &id in items {
+            if let Some(reason) = self.not_a_file(id) {
+                let verb = if cut { "cut" } else { "copied" };
+                let text = format!("“{}” cannot be {verb}. {reason}", self.name(id));
+                self.notice = Some((text, false));
+                return;
+            }
+            if cut && self.refusal(id).is_some() {
+                let text = format!("“{}” cannot be moved, only copied.", self.name(id));
+                self.notice = Some((text, false));
+                return;
+            }
+        }
+        let paths = items.iter().map(|&id| self.scan.tree.path(id)).collect();
+        files.put(Held { paths, cut });
+        self.picked.turn_off();
+        self.notice = None;
+    }
+
+    /// Makes every click add to the selection, starting with what is selected.
+    fn start_picking(&mut self) {
         self.notice = None;
         self.picked.turn_on();
         let chosen = self.selected.take().filter(|_| std::mem::take(&mut self.chosen));
@@ -486,13 +540,10 @@ impl Results {
         }
     }
 
-    fn pick(&mut self, settings: &Settings, id: NodeId) {
+    fn pick(&mut self, id: NodeId) {
         let starting = !self.picked.is_on();
         if starting {
-            self.start_picking(settings);
-            if !self.picked.is_on() {
-                return;
-            }
+            self.start_picking();
         }
         let name = self.name(id);
         let text = if let Some(reason) = self.refusal(id) {
@@ -562,6 +613,8 @@ impl Results {
         for (id, result) in items.into_iter().zip(results) {
             let tree = &mut self.scan.tree;
             match result {
+                // What was there had been replaced.
+                Ok(()) if !tree.exists(id) => {}
                 Ok(()) => {
                     if tree.ancestors(self.folder).any(|folder| folder == id) {
                         self.folder = tree.node(id).parent;
@@ -581,12 +634,49 @@ impl Results {
             changed = true;
         }
         if changed {
-            self.revision += 1;
             (self.selected, self.chosen) = (None, false);
-            self.picked.keep_remaining(&self.scan.tree);
-            let exists = |id| self.scan.tree.exists(id);
-            self.came_from = self.came_from.filter(|&(_, folder, id)| exists(folder) && exists(id));
+            self.keep_remaining();
         }
+    }
+
+    /// Not while something is being deleted, which would no longer be found.
+    fn take_in_changes(&mut self) {
+        if self.running.is_some() || self.changes.is_empty() {
+            return;
+        }
+        let folder = self.scan.tree.path(self.folder);
+        let mut changed = false;
+        for now in std::mem::take(&mut self.changes) {
+            if let Some(folder) = self.scan.update(&now) {
+                self.kinds.update(&self.scan.tree, folder);
+                changed = true;
+            }
+        }
+        if !changed {
+            return;
+        }
+        let tree = &self.scan.tree;
+        if !tree.exists(self.folder) {
+            // There may be another one of that name by now.
+            self.folder = closest_folder(tree, &folder);
+        }
+        if self.selected.is_some_and(|id| !tree.exists(id)) {
+            (self.selected, self.chosen) = (None, false);
+        }
+        if let Some(mut question) = self.question.take() {
+            question.items.retain(|&id| tree.exists(id));
+            self.question = Some(question).filter(|question| !question.items.is_empty());
+        }
+        self.keep_remaining();
+    }
+
+    /// After something in the tree has changed.
+    fn keep_remaining(&mut self) {
+        self.revision += 1;
+        self.picked.keep_remaining(&self.scan.tree);
+        let exists = |id| self.scan.tree.exists(id);
+        self.came_from = self.came_from.filter(|&(_, folder, id)| exists(folder) && exists(id));
+        self.scroll_to = self.scroll_to.filter(|&id| exists(id));
     }
 
     fn describe_deletion(
@@ -732,7 +822,14 @@ impl Results {
         self.items().iter().position(|&id| id == row)
     }
 
-    fn keyboard(&mut self, ui: &Ui, settings: &Settings, keys: Keys, actions: &mut Vec<Action>) {
+    fn keyboard(
+        &mut self,
+        ui: &Ui,
+        settings: &Settings,
+        files: &Files,
+        keys: Keys,
+        actions: &mut Vec<Action>,
+    ) {
         // Leave keys alone while a menu or the settings are open.
         if egui::Popup::is_any_open(ui.ctx())
             || ui.memory(|memory| memory.top_modal_layer()).is_some()
@@ -741,7 +838,7 @@ impl Results {
             return;
         }
         if keys.tapped && !self.picked.is_on() {
-            self.start_picking(settings);
+            self.start_picking();
         }
 
         let pressed = |modifiers, key| ui.ctx().input_mut(|i| i.consume_key(modifiers, key));
@@ -764,6 +861,26 @@ impl Results {
         actions.extend((0..keys.undo).map(|_| Action::Undo));
         if pressed(Modifiers::NONE, Key::Backspace) || pressed(Modifiers::ALT, Key::ArrowLeft) {
             actions.push(Action::Up);
+        }
+        // Without Shift, it would not matter whether that is held down.
+        if let Some(id) = self.selected
+            && pressed(Modifiers::COMMAND | Modifiers::SHIFT, Key::C)
+        {
+            actions.push(Action::CopyPath(id));
+        }
+        let items = || match self.selected {
+            Some(id) => vec![id],
+            None => self.picked.items().to_vec(),
+        };
+        // The second ones are from before there was Ctrl+C, and still in use.
+        if pressed(Modifiers::COMMAND, Key::C) || pressed(Modifiers::COMMAND, Key::Insert) {
+            actions.push(Action::Copy(items()));
+        }
+        if pressed(Modifiers::COMMAND, Key::X) {
+            actions.push(Action::Cut(items()));
+        }
+        if pressed(Modifiers::COMMAND, Key::V) || pressed(Modifiers::SHIFT, Key::Insert) {
+            actions.push(Action::Paste(self.folder));
         }
         // The second ones are for keyboards without a Delete key, like on a Mac.
         let permanent = pressed(Modifiers::SHIFT, Key::Delete)
@@ -801,6 +918,9 @@ impl Results {
         }
         if self.search.is_on() && pressed(Modifiers::NONE, Key::Escape) {
             actions.push(Action::ClearSearch);
+        }
+        if files.waiting().is_some() && pressed(Modifiers::NONE, Key::Escape) {
+            actions.push(Action::GiveUp);
         }
         if let Some(id) = self.selected
             && pressed(Modifiers::NONE, Key::Enter)
@@ -898,10 +1018,17 @@ impl Results {
         actions.extend(left.into_iter().chain(right));
     }
 
-    fn bottom_bar(&self, ui: &mut Ui, settings: &Settings, actions: &mut Vec<Action>) {
+    fn bottom_bar(
+        &self,
+        ui: &mut Ui,
+        settings: &Settings,
+        files: &Files,
+        actions: &mut Vec<Action>,
+    ) {
         let palette = theme::palette(ui);
         let picking = self.picked.is_on();
-        let fill = match picking {
+        let waiting = files.waiting();
+        let fill = match picking || waiting.is_some() {
             true => palette.surface.lerp_to_gamma(palette.accent, 0.16),
             false => palette.surface,
         };
@@ -912,9 +1039,11 @@ impl Results {
             let size = vec2(ui.available_width(), ui.spacing().interact_size.y);
             ui.allocate_ui_with_layout(size, Layout::right_to_left(Align::Center), |ui| {
                 ui.set_min_size(size);
-                match picking {
-                    true => self.picked_bar(ui, settings, actions),
-                    false => self.status(ui, actions),
+                match waiting {
+                    _ if picking => self.picked_bar(ui, settings, actions),
+                    Some(held) => self.waiting_bar(ui, held, actions),
+                    None if files.is_busy() => files.show_progress(ui),
+                    None => self.status(ui, actions),
                 }
             });
         });
@@ -946,13 +1075,42 @@ impl Results {
         });
     }
 
+    /// What was copied or cut, and where it would go. From right to left.
+    fn waiting_bar(&self, ui: &mut Ui, held: &Held, actions: &mut Vec<Action>) {
+        let palette = theme::palette(ui);
+        let label = RichText::new(self.paste_label(self.folder));
+        let button = egui::Button::new(label.color(theme::ink_on(palette.accent)));
+        if ui.add(button.fill(palette.accent)).on_hover_text(format!("{CTRL}+V")).clicked() {
+            actions.push(Action::Paste(self.folder));
+        }
+        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+            let purpose = if held.cut { "move" } else { "copy" };
+            let what = match &held.paths[..] {
+                [path] => shorten(&paste::name(path)),
+                paths => files::describe(paths),
+            };
+            ui.strong(format!("{what} to {purpose}"));
+            if ui.button("Cancel").on_hover_text("Esc").clicked() {
+                actions.push(Action::GiveUp);
+            }
+            let (text, color) = match &self.notice {
+                Some((text, true)) => (text.as_str(), palette.danger),
+                Some((text, false)) => (text.as_str(), palette.ink),
+                None => ("Open the folder to put it into.", palette.ink_soft),
+            };
+            ui.add(Label::new(RichText::new(text).color(color)).truncate());
+        });
+    }
+
+    fn paste_label(&self, folder: NodeId) -> String {
+        format!("Paste into “{}”", shorten(&paste::name(&self.scan.tree.path(folder))))
+    }
+
     /// The count, and what to do with all of it. From right to left.
     fn picked_bar(&self, ui: &mut Ui, settings: &Settings, actions: &mut Vec<Action>) {
         let palette = theme::palette(ui);
         let items = self.picked.items();
-        let allowed = methods(settings);
-        let shown = if allowed.is_empty() { &[Method::RecycleBin] } else { allowed };
-        for &method in shown {
+        for &method in methods(settings) {
             let label = RichText::new(delete_label(method, items.len()));
             let button = match method {
                 Method::RecycleBin => {
@@ -961,13 +1119,18 @@ impl Results {
                 }
                 Method::Permanent => egui::Button::new(label),
             };
-            let enabled = !items.is_empty() && !allowed.is_empty();
-            let button = ui.add_enabled(enabled, button).on_disabled_hover_text(match items {
-                [] => "Nothing is selected yet.",
-                _ => "Deleting is turned off in the settings.",
-            });
-            if button.clicked() {
+            let button = ui.add_enabled(!items.is_empty(), button);
+            if button.on_disabled_hover_text(NOTHING_SELECTED).clicked() {
                 actions.push(Action::AskToDelete(items.to_vec(), method));
+            }
+        }
+        for (label, key, action) in
+            [("Cut", "X", Action::Cut as fn(_) -> _), ("Copy", "C", Action::Copy)]
+        {
+            let button = ui.add_enabled(!items.is_empty(), egui::Button::new(label));
+            let button = button.on_hover_text(format!("{CTRL}+{key}"));
+            if button.on_disabled_hover_text(NOTHING_SELECTED).clicked() {
+                actions.push(action(items.to_vec()));
             }
         }
         ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
@@ -984,7 +1147,7 @@ impl Results {
                 actions.push(Action::Clear);
             }
             let help = match items {
-                [] => "Click everything you want to delete.".to_owned(),
+                [] => "Click everything you want to select.".to_owned(),
                 _ => format!("Click adds, {CTRL}+click takes out, {CTRL}+Z undoes."),
             };
             let (text, color) = match &self.notice {
@@ -1045,7 +1208,13 @@ impl Results {
         });
     }
 
-    fn table_panel(&mut self, ui: &mut Ui, settings: &Settings, actions: &mut Vec<Action>) {
+    fn table_panel(
+        &mut self,
+        ui: &mut Ui,
+        settings: &Settings,
+        files: &Files,
+        actions: &mut Vec<Action>,
+    ) {
         let frame = egui::Frame::new()
             .fill(theme::palette(ui).surface)
             .inner_margin(egui::Margin { left: 12, right: 8, top: 4, bottom: 0 });
@@ -1058,10 +1227,14 @@ impl Results {
             ui.add_space(2.0);
             self.refresh_lists(settings.metric);
             match self.tab {
-                Tab::Contents | Tab::LargestFiles => self.items_table(ui, settings, actions),
+                Tab::Contents => {
+                    self.empty_space(ui, actions);
+                    self.items_table(ui, settings, files, actions);
+                }
+                Tab::LargestFiles => self.items_table(ui, settings, files, actions),
                 Tab::Found => {
                     self.found_summary(ui, actions);
-                    self.items_table(ui, settings, actions);
+                    self.items_table(ui, settings, files, actions);
                 }
                 Tab::FileTypes => self.types_table(ui),
                 Tab::Changes => self.changes_table(ui, settings, actions),
@@ -1169,7 +1342,34 @@ impl Results {
         });
     }
 
-    fn items_table(&mut self, ui: &mut Ui, settings: &Settings, actions: &mut Vec<Action>) {
+    /// Wherever there is no item in the list, the menu is about the folder.
+    fn empty_space(&self, ui: &mut Ui, actions: &mut Vec<Action>) {
+        if self.scan.tree.node(self.folder).is_hidden() {
+            return;
+        }
+        let id = ui.scope_id().with("empty space");
+        let space = ui.interact(ui.available_rect_before_wrap(), id, Sense::click());
+        space.context_menu(|ui| {
+            for (label, action) in [
+                (self.paste_label(self.folder), Action::Paste(self.folder)),
+                (format!("Show in {FILE_MANAGER}"), Action::Reveal(self.folder)),
+                ("Copy path".to_owned(), Action::CopyPath(self.folder)),
+            ] {
+                if ui.button(label).clicked() {
+                    actions.push(action);
+                    ui.close();
+                }
+            }
+        });
+    }
+
+    fn items_table(
+        &mut self,
+        ui: &mut Ui,
+        settings: &Settings,
+        files: &Files,
+        actions: &mut Vec<Action>,
+    ) {
         let tree = &self.scan.tree;
         let items = self.lists.items.as_ref().map_or(&[][..], |(_, items)| items);
         if items.is_empty() {
@@ -1227,6 +1427,9 @@ impl Results {
                 let mark = self.mark(id, &partly);
                 row.set_selected(selected == Some(id) || mark == Some(Mark::Picked));
                 row.col(|ui| {
+                    if files.any_cut() && files.is_cut(&tree.path(id)) {
+                        ui.multiply_opacity(0.45);
+                    }
                     name_cell(ui, tree, id, mark, None);
                     if let Some(searched) = &searched
                         && let Some(folder) = tree.path(id).parent()
@@ -1429,7 +1632,13 @@ impl Results {
         }
     }
 
+    /// Why this cannot be selected, deleted or moved.
     fn refusal(&self, id: NodeId) -> Option<&'static str> {
+        self.not_a_file(id).or_else(|| delete::refusal(&self.scan.tree.path(id)))
+    }
+
+    /// Why this cannot even be copied.
+    fn not_a_file(&self, id: NodeId) -> Option<&'static str> {
         let node = self.scan.tree.node(id);
         if id == ROOT {
             Some("This is the folder being shown.")
@@ -1438,7 +1647,7 @@ impl Results {
         } else if node.flags.contains(Flags::LINK) {
             Some("This is a link to somewhere else.")
         } else {
-            delete::refusal(&self.scan.tree.path(id))
+            None
         }
     }
 
@@ -1471,9 +1680,20 @@ impl Results {
         item(ui, "Open", Action::Open(id));
         item(ui, &format!("Show in {FILE_MANAGER}"), Action::Reveal(id));
         item(ui, "Copy path", Action::CopyPath(id));
-        if settings.deleting == Deleting::Off {
-            return;
+        ui.separator();
+        let picked = self.picked.items();
+        if !picked.is_empty() || is_item {
+            let items = if picked.is_empty() { vec![id] } else { picked.to_vec() };
+            let what = match picked.len() {
+                0 => String::new(),
+                count => format!(" {}", count_items(count)),
+            };
+            item(ui, &format!("Copy{what}"), Action::Copy(items.clone()));
+            item(ui, &format!("Cut{what}"), Action::Cut(items));
         }
+        let is_folder = node.is_dir() && !node.flags.contains(Flags::LINK);
+        let folder = if is_folder { id } else { node.parent };
+        item(ui, &self.paste_label(folder), Action::Paste(folder));
         ui.separator();
         let refusal = self.refusal(id);
         if self.picked.contains(id) {
@@ -1484,7 +1704,9 @@ impl Results {
         } else if is_item && refusal.is_none() {
             item(ui, "Add to selection", Action::Pick(id));
         }
-        let picked = self.picked.items();
+        if settings.deleting == Deleting::Off {
+            return;
+        }
         if let (Some(reason), []) = (refusal, picked) {
             ui.add_enabled(false, egui::Button::new("Cannot be deleted here"))
                 .on_disabled_hover_text(reason);
@@ -1618,6 +1840,23 @@ impl Results {
     }
 }
 
+const NOTHING_SELECTED: &str = "Nothing is selected yet.";
+
+/// This folder, or else the next one around it that there is.
+fn closest_folder(tree: &Tree, path: &Path) -> NodeId {
+    let find = |path| tree.find(path).filter(|&id| tree.node(id).is_dir());
+    path.ancestors().find_map(find).unwrap_or(ROOT)
+}
+
+/// So that it fits on a button.
+fn shorten(name: &str) -> String {
+    const LONGEST: usize = 28;
+    match name.chars().count() > LONGEST {
+        true => name.chars().take(LONGEST - 1).chain(['…']).collect(),
+        false => name.to_owned(),
+    }
+}
+
 /// The ways of deleting that the settings allow.
 fn methods(settings: &Settings) -> &'static [Method] {
     match settings.deleting {
@@ -1659,27 +1898,39 @@ mod tests {
     use std::time::Duration;
 
     use diskah_core::treemap::Content;
-    use diskah_core::{Hidden, HiddenSpace, Tree};
+    use diskah_core::{Hidden, HiddenSpace};
     use eframe::egui::{PointerButton, Rect, pos2};
     use egui_kittest::Harness;
     use egui_kittest::kittest::Queryable;
 
+    use crate::clipboard::fake::Fake;
     use crate::sys::CTRL_HELD;
     use crate::treemap::Look;
 
     pub struct State {
         pub results: Results,
         settings: Settings,
+        files: Files,
+        clipboard: Fake,
     }
 
     pub fn harness(tree: Tree, deleting: Deleting) -> Harness<'static, State> {
+        let clipboard = Fake::default();
         let state = State {
             results: Results::new(Scan::of(tree)),
             settings: Settings { deleting, ..Settings::default() },
+            files: Files::new(Box::new(clipboard.clone())),
+            clipboard,
         };
         let mut harness = Harness::builder().with_size([1100.0, 700.0]).build_ui_state(
             |ui, state: &mut State| {
-                state.results.show(ui, &state.settings);
+                // What else the app does in every frame.
+                state.files.refresh(ui.ctx());
+                for now in state.files.take_updates() {
+                    state.results.take_in(Arc::new(now));
+                }
+                state.results.show(ui, &state.settings, &mut state.files);
+                state.files.show_dialogs(ui.ctx());
             },
             state,
         );
@@ -2288,16 +2539,255 @@ mod tests {
     }
 
     #[test]
-    fn nothing_can_be_picked_when_deleting_is_off() {
+    fn what_is_picked_can_be_copied_but_not_deleted_when_deleting_is_off() {
         let mut harness = harness(sample(), Deleting::Off);
         tap_ctrl(&mut harness);
-        assert!(!is_picking(&harness));
-        assert!(notice(&harness).contains("turned off in the settings"));
-        harness.get_by_label("notes").click_modifiers(CTRL_HELD);
+        ctrl_click(&mut harness, "notes");
+        click(&mut harness, "movies");
+        assert_eq!(picked(&harness), ["notes", "movies"]);
+        let offers = |harness: &Harness<'_, State>, label: &str| {
+            harness.query_all_by_label_contains(label).count() > 0
+        };
+        let delete = [BIN, "Delete"];
+        assert!(!delete.iter().any(|label| offers(&harness, label)));
+        open_menu(&mut harness, "notes");
+        assert!(offers(&harness, "Copy 2 items") && offers(&harness, "Take out of selection"));
+        assert!(!delete.iter().any(|label| offers(&harness, label)));
+        press(&mut harness, Key::Escape);
+        press(&mut harness, Key::Delete);
+        assert!(harness.state().results.question.is_none());
+        click(&mut harness, "Copy");
+        assert_eq!(harness.state().clipboard.now().unwrap().paths.len(), 2);
+    }
+
+    /// The files in a folder of their own, where they can be moved around.
+    fn real(files: &[(&str, usize)]) -> (tempfile::TempDir, Harness<'static, State>) {
+        let dir = tempfile::tempdir().unwrap();
+        for &(path, size) in files {
+            let (folder, name) = path.rsplit_once('/').unwrap_or(("", path));
+            let folder = dir.path().join(folder);
+            std::fs::create_dir_all(&folder).unwrap();
+            if !name.is_empty() {
+                std::fs::write(folder.join(name), vec![1; size]).unwrap();
+            }
+        }
+        let tree = diskah_core::scan(dir.path(), &Default::default()).unwrap().tree;
+        (dir, harness(tree, Deleting::RecycleBinAndPermanent))
+    }
+
+    fn press_ctrl(harness: &mut Harness<'_, State>, key: Key) {
+        harness.key_press_modifiers(CTRL_HELD, key);
+        harness.run_steps(2);
+    }
+
+    /// Until what was started is pasted and shown.
+    fn wait_for_paste(harness: &mut Harness<'_, State>) {
+        assert!(harness.state().files.is_busy(), "{}", notice(harness));
+        for _ in 0..1000 {
+            harness.step();
+            if !harness.state().files.is_busy() {
+                harness.run_steps(3);
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!("it took more than 10 seconds");
+    }
+
+    /// The folder that is open, seen from where the scan starts.
+    fn open_folder(harness: &Harness<'_, State>) -> String {
+        let results = &harness.state().results;
+        let path = results.scan.tree.path(results.folder);
+        let root = results.scan.tree.path(ROOT);
+        path.strip_prefix(root).unwrap().to_string_lossy().replace('\\', "/")
+    }
+
+    #[test]
+    fn keys_copy_and_cut_into_the_folder_that_is_open() {
+        let files = [("a/x.bin", 60_000), ("a/y.bin", 20_000), ("b/z.bin", 10_000)];
+        let (dir, mut harness) = real(&files);
+        double_click(&mut harness, "a");
+        click(&mut harness, "x.bin");
+        press_ctrl(&mut harness, Key::C);
+        let copied = Held { paths: vec![dir.path().join("a").join("x.bin")], cut: false };
+        assert_eq!(harness.state().clipboard.now(), Some(copied));
+        assert!(harness.query_by_label("x.bin to copy").is_some());
+        press(&mut harness, Key::Backspace);
+        double_click(&mut harness, "b");
+        assert!(harness.query_by_label("Paste into “b”").is_some());
+
+        press_ctrl(&mut harness, Key::V);
+        wait_for_paste(&mut harness);
+        assert_eq!(notice(&harness), "Copied “x.bin” into “b”.");
+        assert_eq!(names(&harness), ["x.bin", "z.bin"]);
+        tile(&harness, "x.bin");
+        assert_eq!(open_folder(&harness), "b");
+        press(&mut harness, Key::Backspace);
+        let results = &harness.state().results;
+        assert_eq!(results.scan.tree.node(ROOT).files, 4);
+        let added = results.scan.tree.find(&dir.path().join("b").join("x.bin")).unwrap();
+        assert_eq!(results.kinds.of(added), Kind::of("x.bin".as_ref()));
+
+        double_click(&mut harness, "a");
+        click(&mut harness, "y.bin");
+        press_ctrl(&mut harness, Key::X);
+        assert!(harness.query_by_label("y.bin to move").is_some());
+        press(&mut harness, Key::Backspace);
+        harness.key_press_modifiers(Modifiers::SHIFT, Key::Insert);
+        harness.run_steps(2);
+        wait_for_paste(&mut harness);
+        assert!(notice(&harness).starts_with("Moved “y.bin” into"), "{}", notice(&harness));
+        assert!(dir.path().join("y.bin").exists());
+        assert!(!dir.path().join("a").join("y.bin").exists());
+        double_click(&mut harness, "a");
+        assert_eq!(names(&harness), ["x.bin"]);
+        assert_eq!(harness.state().clipboard.now(), None);
+    }
+
+    #[test]
+    fn the_menu_pastes_into_a_folder_without_opening_it() {
+        let files = [("x.bin", 60_000), ("y.bin", 30_000), ("other.bin", 10_000), ("b/", 0)];
+        let (dir, mut harness) = real(&files);
+        ctrl_click(&mut harness, "x.bin");
+        click(&mut harness, "y.bin");
+        open_menu(&mut harness, "x.bin");
+        click(&mut harness, "Cut 2 items");
+        assert!(!is_picking(&harness), "they are on the clipboard now");
+        assert!(harness.query_by_label("2 items to move").is_some());
+        let files = &harness.state().files;
+        assert!(files.is_cut(&dir.path().join("x.bin")) && !files.is_cut(&dir.path().join("b")));
+
+        open_menu(&mut harness, "b");
+        click(&mut harness, "Paste into “b”");
+        wait_for_paste(&mut harness);
+        assert_eq!(notice(&harness), "Moved 2 items into “b”.");
+        assert_eq!(names(&harness), ["b", "other.bin"]);
+        let results = &harness.state().results;
+        let folder = results.scan.tree.find(&dir.path().join("b")).unwrap();
+        assert_eq!(results.scan.tree.node(folder).files, 2);
+        assert_eq!(open_folder(&harness), "");
+    }
+
+    #[test]
+    fn the_menu_of_the_list_is_about_the_open_folder() {
+        let (dir, mut harness) = real(&[("a/x.bin", 60_000), ("b/y.bin", 30_000)]);
+        double_click(&mut harness, "a");
+        click(&mut harness, "x.bin");
+        press_ctrl(&mut harness, Key::Insert);
+        press(&mut harness, Key::Backspace);
+        double_click(&mut harness, "b");
+        let below = harness.get_by_label("y.bin").rect().center() + vec2(0.0, 150.0);
+        harness.hover_at(below);
+        for pressed in [true, false] {
+            let (button, modifiers) = (PointerButton::Secondary, Modifiers::NONE);
+            harness.event(egui::Event::PointerButton { pos: below, button, pressed, modifiers });
+        }
         harness.run_steps(3);
-        assert!(!is_picking(&harness));
-        open_menu(&mut harness, "movies");
-        assert!(harness.query_by_label("Add to selection").is_none());
+        // The other one is the button at the bottom.
+        let labels = harness.get_all_by_label("Paste into “b”");
+        let in_menu = labels.min_by(|a, b| a.rect().top().total_cmp(&b.rect().top())).unwrap();
+        in_menu.click();
+        harness.run_steps(2);
+        wait_for_paste(&mut harness);
+        assert!(dir.path().join("b").join("x.bin").exists());
+        assert_eq!(names(&harness), ["x.bin", "y.bin"]);
+    }
+
+    #[test]
+    fn what_waits_is_given_up_with_escape_or_the_button() {
+        for with_key in [true, false] {
+            let mut harness = harness(sample(), Deleting::Off);
+            click(&mut harness, "notes");
+            press_ctrl(&mut harness, Key::X);
+            assert!(harness.state().files.any_cut());
+            assert!(harness.query_by_label("Paste into “stuff”").is_some());
+            match with_key {
+                true => press(&mut harness, Key::Escape),
+                false => click(&mut harness, "Cancel"),
+            }
+            harness.run_steps(3);
+            assert!(harness.query_by_label_contains("to move").is_none());
+            assert!(!harness.state().files.any_cut());
+            assert_eq!(harness.state().clipboard.now(), None);
+        }
+    }
+
+    #[test]
+    fn what_is_no_file_cannot_be_copied_and_what_is_needed_cannot_be_moved() {
+        let mut harness = harness(sample_with_hidden_space(), Deleting::Off);
+        click(&mut harness, "Hidden");
+        press_ctrl(&mut harness, Key::C);
+        assert!(notice(&harness).starts_with("“Hidden” cannot be copied. "));
+        press(&mut harness, Key::Enter);
+        press_ctrl(&mut harness, Key::V);
+        assert!(!notice(&harness).is_empty() && !harness.state().files.is_busy());
+        assert_eq!(harness.state().clipboard.now(), None);
+
+        let home = std::env::home_dir().unwrap();
+        let name = home.file_name().unwrap().to_str().unwrap();
+        let tree = Tree::from_files(home.parent().unwrap().into(), &[(&format!("{name}/x"), 9)]);
+        let mut harness = super::tests::harness(tree, Deleting::Off);
+        press(&mut harness, Key::ArrowDown);
+        press_ctrl(&mut harness, Key::X);
+        assert!(notice(&harness).ends_with("cannot be moved, only copied."));
+        assert_eq!(harness.state().clipboard.now(), None);
+        press_ctrl(&mut harness, Key::C);
+        assert_eq!(harness.state().clipboard.now(), Some(Held { paths: vec![home], cut: false }));
+    }
+
+    #[test]
+    fn a_path_is_copied_as_text() {
+        let mut harness = harness(sample(), Deleting::Off);
+        click(&mut harness, "notes");
+        harness.event(egui::Event::Key {
+            key: Key::C,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: CTRL_HELD | Modifiers::SHIFT,
+        });
+        harness.step();
+        let commands = &harness.output().platform_output.commands;
+        let path = harness.state().results.scan.tree.path(ROOT).join("notes");
+        assert_eq!(commands[..], [egui::OutputCommand::CopyText(path.display().to_string())]);
+        assert_eq!(harness.state().clipboard.now(), None);
+    }
+
+    #[test]
+    fn the_view_stays_where_it_is_as_far_as_that_is_still_there() {
+        let files = [("a/b/x.bin", 60_000), ("a/b/y.bin", 30_000), ("z.bin", 10_000)];
+        let (dir, mut harness) = real(&files);
+        let update = |harness: &mut Harness<'_, State>, folder: &Path, name: &str| {
+            let now = Contents::read(folder, &[name.into()], &Progress::default()).unwrap();
+            harness.state_mut().results.take_in(Arc::new(now));
+            harness.run_steps(3);
+        };
+        ctrl_click(&mut harness, "z.bin");
+        double_click(&mut harness, "a");
+        double_click(&mut harness, "b");
+        click(&mut harness, "x.bin");
+        assert_eq!(picked(&harness), ["z.bin", "x.bin"]);
+        press(&mut harness, Key::Delete);
+        assert!(harness.state().results.question.is_some());
+
+        // Another folder of the same name takes its place.
+        std::fs::rename(dir.path().join("a").join("b"), dir.path().join("c")).unwrap();
+        std::fs::create_dir(dir.path().join("a").join("b")).unwrap();
+        std::fs::write(dir.path().join("a").join("b").join("new.bin"), vec![1; 50_000]).unwrap();
+        update(&mut harness, &dir.path().join("a"), "b");
+        assert_eq!(open_folder(&harness), "a/b");
+        assert_eq!(names(&harness), ["new.bin"]);
+        assert_eq!(picked(&harness), ["z.bin"]);
+        let question = harness.state().results.question.as_ref().unwrap();
+        assert_eq!(question.items, harness.state().results.picked.items());
+
+        std::fs::remove_dir_all(dir.path().join("a")).unwrap();
+        update(&mut harness, dir.path(), "a");
+        assert_eq!(open_folder(&harness), "");
+        assert_eq!(names(&harness), ["z.bin"], "only what it was told about");
+        std::fs::remove_file(dir.path().join("z.bin")).unwrap();
+        update(&mut harness, dir.path(), "z.bin");
+        assert!(harness.state().results.question.is_none() && picked(&harness).is_empty());
     }
 
     #[test]
@@ -2556,7 +3046,11 @@ mod tests {
             press(&mut harness, key);
         }
         harness.key_press_modifiers(Modifiers::SHIFT, Key::Delete);
+        for key in [Key::C, Key::X, Key::V] {
+            harness.key_press_modifiers(CTRL_HELD, key);
+        }
         undo(&mut harness);
+        assert_eq!(harness.state().clipboard.now(), None);
         let results = &harness.state().results;
         assert!(results.question.is_none());
         assert_eq!(results.name(results.folder), "movies");

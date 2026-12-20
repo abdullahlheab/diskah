@@ -3,11 +3,12 @@
 pub mod delete;
 pub mod drives;
 pub mod hidden;
+pub mod paste;
 pub mod shell;
 mod trash;
 pub mod update;
 
-pub use crate::sys::unix::admin;
+pub use crate::sys::unix::{admin, clipboard};
 
 use std::io;
 use std::os::unix::process::CommandExt;

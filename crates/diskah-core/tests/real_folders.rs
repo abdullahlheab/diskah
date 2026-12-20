@@ -1,10 +1,13 @@
 //! Scans real temporary folders, to check what only the filesystem can tell.
 
+use std::ffi::OsString;
 use std::fs;
 use std::io::Write;
 use std::path::Path;
 
-use diskah_core::{Flags, NodeId, Progress, ROOT, Scan, ScanError, Tree, measure, rescan, scan};
+use diskah_core::{
+    Contents, Flags, NodeId, Progress, ROOT, Scan, ScanError, Tree, measure, rescan, scan,
+};
 
 fn scan_ok(path: &Path) -> Scan {
     scan(path, &Progress::default()).expect("scan failed")
@@ -50,6 +53,46 @@ fn folders_with_many_entries_are_read_completely() {
     assert_eq!(scan.tree.children(ROOT).count(), 2_000);
     // Only Windows tells, and only once a list outgrows the folder's record.
     assert_eq!(scan.folder_lists > 0, cfg!(windows));
+}
+
+#[test]
+fn a_scan_takes_in_what_has_changed_in_a_folder() {
+    let dir = tempfile::tempdir().unwrap();
+    let folder = dir.path().join("folder");
+    fs::create_dir_all(folder.join("gone")).unwrap();
+    fs::write(folder.join("gone/file"), vec![1; 5_000]).unwrap();
+    fs::write(folder.join("Grown"), vec![1; 1_000]).unwrap();
+    fs::write(folder.join("kept"), vec![1; 100]).unwrap();
+    let mut scan = scan_ok(dir.path());
+    let kept = find(&scan.tree, "folder/kept");
+
+    fs::remove_dir_all(folder.join("gone")).unwrap();
+    fs::write(folder.join("Grown"), vec![1; 2_000]).unwrap();
+    fs::write(folder.join("kept"), vec![1; 200]).unwrap();
+    fs::create_dir_all(folder.join("new/sub")).unwrap();
+    fs::write(folder.join("new/sub/file"), vec![1; 10_000]).unwrap();
+    let read = |folder: &Path, names: &[&str]| {
+        let names: Vec<OsString> = names.iter().map(OsString::from).collect();
+        Contents::read(folder, &names, &Progress::default())
+    };
+    let now = read(&folder, &["gone", "Grown", "new", "never there"]).unwrap();
+    for _ in 0..2 {
+        assert_eq!(scan.update(&now), Some(find(&scan.tree, "folder")));
+        let Scan { tree, .. } = &scan;
+        // Nobody asked about the one that was kept.
+        assert_eq!((tree.node(ROOT).size, tree.node(ROOT).files), (12_100, 3));
+        assert_eq!(tree.node(find(tree, "folder/new/sub/file")).size, 10_000);
+        assert_eq!(find(tree, "folder/kept"), kept);
+        assert_eq!(tree.find(&tree.root_path().join("folder").join("gone")), None);
+    }
+
+    // Looking at the changes only must not rely on what was never remembered.
+    let again = rescan(&scan.tree, scan.memory.as_ref(), &Progress::default()).unwrap();
+    assert_eq!((again.tree.node(ROOT).size, again.tree.node(ROOT).files), (12_200, 3));
+
+    let elsewhere = tempfile::tempdir().unwrap();
+    assert_eq!(scan.update(&read(elsewhere.path(), &["a"]).unwrap()), None);
+    assert!(read(&folder.join("missing"), &["a"]).is_err());
 }
 
 #[test]
