@@ -551,7 +551,6 @@ mod tests {
         assert!(harness.query_by_label("file 7").is_none());
         assert!(harness.query_by_label("and 2 more").is_some());
         harness.get_by_label("Keep both").click();
-        harness.step();
         assert_eq!(finish(&mut harness).0, "Copied “x” into “to”.");
         assert!(path("to/x").exists());
     }
@@ -580,7 +579,6 @@ mod tests {
         close(&mut harness);
         assert_eq!(commands(&harness), [egui::ViewportCommand::CancelClose]);
         harness.get_by_label("Keep both").click();
-        harness.step();
         finish(&mut harness);
         assert_eq!(commands(&harness), [egui::ViewportCommand::Close]);
         assert!(path("to/x").exists());

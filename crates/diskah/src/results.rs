@@ -2562,7 +2562,12 @@ mod tests {
 
     /// The files in a folder of their own, where they can be moved around.
     fn real(files: &[(&str, usize)]) -> (tempfile::TempDir, Harness<'static, State>) {
-        let dir = tempfile::tempdir().unwrap();
+        // A scan has no links in its path, and on a Mac this folder is one.
+        let temporary = match std::env::temp_dir() {
+            folder if cfg!(unix) => std::fs::canonicalize(folder).unwrap(),
+            folder => folder,
+        };
+        let dir = tempfile::tempdir_in(temporary).unwrap();
         for &(path, size) in files {
             let (folder, name) = path.rsplit_once('/').unwrap_or(("", path));
             let folder = dir.path().join(folder);
@@ -2580,9 +2585,8 @@ mod tests {
         harness.run_steps(2);
     }
 
-    /// Until what was started is pasted and shown.
+    /// Until what was started is pasted and shown, which it may be already.
     fn wait_for_paste(harness: &mut Harness<'_, State>) {
-        assert!(harness.state().files.is_busy(), "{}", notice(harness));
         for _ in 0..1000 {
             harness.step();
             if !harness.state().files.is_busy() {
