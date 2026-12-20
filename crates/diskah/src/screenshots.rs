@@ -35,6 +35,18 @@ fn add(files: &mut Vec<(String, u64)>, folder: &str, names: &[&str], count: usiz
     }
 }
 
+/// Files that are there twice, and what they are copies of.
+const COPIES: [(&str, &str); 8] = [
+    ("Downloads/ubuntu_002 (1).iso", "Virtual machines/Installers/ubuntu_002.iso"),
+    ("Downloads/ubuntu_002 (2).iso", "Virtual machines/Installers/ubuntu_002.iso"),
+    ("Downloads/final_003.mp4", "Videos/Exports/final_003.mp4"),
+    ("Desktop/To sort/clip_007.mp4", "Videos/Holiday 2025/clip_007.mp4"),
+    ("Desktop/To sort/drone_004.mov", "Videos/Holiday 2025/drone_004.mov"),
+    ("Desktop/To sort/IMG_011.cr3", "Photos/2024/Mountains/IMG_011.cr3"),
+    ("Documents/recording_006 copy.mkv", "Videos/Screen recordings/recording_006.mkv"),
+    ("Documents/run_002.parquet", "Projects/simulator/results/run_002.parquet"),
+];
+
 fn tree() -> Tree {
     tree_without(&[])
 }
@@ -64,6 +76,10 @@ fn tree_without(folders: &[&str]) -> Tree {
     put("Projects/simulator/results", &["run_#.csv", "run_#.parquet"], 60, 9.5);
     put("Music", &["track_#.flac", "track_#.mp3"], 210, 11.0);
     put("Documents/Scans", &["scan_#.pdf"], 70, 2.1);
+    for (copy, of) in COPIES {
+        let (_, size) = *files.iter().find(|(path, _)| path == of).unwrap();
+        files.push((copy.to_owned(), size));
+    }
     files.retain(|(path, _)| !folders.iter().any(|folder| path.starts_with(folder)));
     let files: Vec<_> = files.iter().map(|(path, size)| (path.as_str(), *size)).collect();
     let mut tree = Tree::from_files(PathBuf::from(r"C:\"), &files);
@@ -82,6 +98,11 @@ fn tree_without(folders: &[&str]) -> Tree {
     for (i, id) in (0..).zip(tree.largest_files(ROOT, Metric::Logical, 10_000)) {
         let days_ago = i * 7919 % 900;
         tree.set_modified(id, 1_780_000_000 - days_ago * 86_400);
+    }
+    let find = |path: &str| tree.find(&Path::new(r"C:\").join(path));
+    let copies = COPIES.map(|(copy, of)| find(copy).zip(find(of)));
+    for (copy, of) in copies.into_iter().flatten() {
+        tree.set_modified(copy, tree.node(of).modified);
     }
     tree
 }
@@ -162,6 +183,25 @@ fn changes() {
         std::thread::sleep(Duration::from_millis(20));
     }
     save(&mut harness, "changes.png");
+}
+
+#[test]
+#[ignore = "writes the README's pictures"]
+fn duplicates() {
+    let mut harness = results(Theme::Light);
+    let tree = tree();
+    let find = |path: &str| tree.find(&Path::new(r"C:\").join(path)).unwrap();
+    let mut originals: Vec<&str> = COPIES.iter().map(|(_, of)| *of).collect();
+    originals.dedup();
+    let groups = originals.into_iter().map(|original| {
+        let copies = COPIES.iter().filter(|(_, of)| *of == original);
+        copies.map(|(copy, _)| find(copy)).chain([find(original)]).collect()
+    });
+    harness.state_mut().show_copies(groups.collect());
+    harness.get_by_label("Duplicates").click();
+    harness.run_steps(2);
+    harness.get_by_label("Select extras").click();
+    save(&mut harness, "duplicates.png");
 }
 
 #[test]

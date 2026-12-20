@@ -1,5 +1,7 @@
 //! Several files and folders picked to be deleted together.
 
+use std::collections::HashSet;
+
 use diskah_core::{NodeId, Tree};
 use eframe::egui::{Event, InputState, Key, Modifiers};
 
@@ -29,7 +31,7 @@ pub enum Added {
 /// The difference an undo made.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Undone {
-    TookOut(NodeId),
+    TookOut(Vec<NodeId>),
     PutBack(Vec<NodeId>),
 }
 
@@ -75,6 +77,21 @@ impl Picked {
         Added::Yes
     }
 
+    /// Adds all of these files at once and takes another one out, which one
+    /// undo reverses. Returns how many were not picked before.
+    pub fn exchange(&mut self, tree: &Tree, files: &[NodeId], out: Option<NodeId>) -> usize {
+        self.on = true;
+        let before: HashSet<NodeId> = self.items.iter().copied().collect();
+        let is_new = |&id: &NodeId| !tree.ancestors(id).any(|id| before.contains(&id));
+        let new: Vec<NodeId> = files.iter().copied().filter(is_new).collect();
+        if !new.is_empty() || out.is_some_and(|id| before.contains(&id)) {
+            self.remember();
+            self.items.retain(|&item| Some(item) != out);
+            self.items.extend(&new);
+        }
+        new.len()
+    }
+
     pub fn take_out(&mut self, id: NodeId) {
         if self.contains(id) {
             self.remember();
@@ -101,10 +118,11 @@ impl Picked {
         let after = std::mem::replace(&mut self.items, before);
         self.on = true;
         self.fresh = None;
-        let added = after.into_iter().find(|&id| !self.contains(id));
-        Some(match added {
-            Some(id) => Undone::TookOut(id),
-            None => Undone::PutBack(self.items.clone()),
+        let now: HashSet<NodeId> = self.items.iter().copied().collect();
+        let added: Vec<NodeId> = after.into_iter().filter(|id| !now.contains(id)).collect();
+        Some(match added.is_empty() {
+            false => Undone::TookOut(added),
+            true => Undone::PutBack(self.items.clone()),
         })
     }
 
@@ -239,10 +257,10 @@ mod tests {
             assert_eq!(picked.add(&tree, one), Added::Already);
         }
         assert_eq!(picked.items(), [one, four, five]);
-        assert_eq!(picked.undo(), Some(Undone::TookOut(five)));
-        assert_eq!(picked.undo(), Some(Undone::TookOut(four)));
+        assert_eq!(picked.undo(), Some(Undone::TookOut(vec![five])));
+        assert_eq!(picked.undo(), Some(Undone::TookOut(vec![four])));
         assert_eq!(picked.items(), [one]);
-        assert_eq!(picked.undo(), Some(Undone::TookOut(one)));
+        assert_eq!(picked.undo(), Some(Undone::TookOut(vec![one])));
         assert_eq!(picked.undo(), None);
         assert!(picked.is_on());
     }
@@ -259,8 +277,28 @@ mod tests {
         assert_eq!(picked.add(&tree, two), Added::Within(a));
         assert_eq!(picked.add(&tree, b), Added::Within(a));
         assert_eq!(picked.around(&tree, a), None);
-        assert_eq!(picked.undo(), Some(Undone::TookOut(a)));
+        assert_eq!(picked.undo(), Some(Undone::TookOut(vec![a])));
         assert_eq!(picked.items(), [two, four]);
+    }
+
+    #[test]
+    fn several_files_at_once_are_one_step() {
+        let tree = sample();
+        let [a, one, four, five] = ["a", "a/one", "four", "five"].map(|path| find(&tree, path));
+        let mut picked = Picked::default();
+        assert_eq!(picked.exchange(&tree, &[one, four], None), 2);
+        assert!(picked.is_on());
+        assert_eq!(picked.exchange(&tree, &[one, four], Some(five)), 0);
+        assert_eq!(picked.exchange(&tree, &[one, five], Some(four)), 1);
+        assert_eq!(picked.items(), [one, five]);
+        assert_eq!(picked.undo(), Some(Undone::TookOut(vec![five])));
+        assert_eq!(picked.items(), [one, four]);
+        assert_eq!(picked.undo(), Some(Undone::TookOut(vec![one, four])));
+        assert_eq!(picked.undo(), None);
+
+        picked.add(&tree, a);
+        assert_eq!(picked.exchange(&tree, &[one, four], None), 1, "one is included already");
+        assert_eq!(picked.items(), [a, four]);
     }
 
     #[test]

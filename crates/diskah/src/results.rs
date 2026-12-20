@@ -1,4 +1,5 @@
 mod changes;
+mod duplicates;
 
 use std::cmp::Reverse;
 use std::collections::HashSet;
@@ -32,6 +33,7 @@ use crate::theme;
 use crate::treemap::{Highlight, Lit, Reason, Scene, Treemap};
 
 use changes::{ChangesBy, Comparison};
+use duplicates::{Copies, CopiesBy, NO_LONGER_A_COPY, delete_checked};
 
 const LARGEST: usize = 500;
 /// More than anyone would scroll through.
@@ -54,6 +56,8 @@ enum Action {
     Select(NodeId),
     /// Add to the items to delete together.
     Pick(NodeId),
+    /// The same for all copies but this one, or but one of each listed file.
+    PickExtras(Option<NodeId>),
     TakeOut(NodeId),
     Undo,
     Clear,
@@ -83,6 +87,8 @@ enum Tab {
     FileTypes,
     /// What has changed since an earlier scan.
     Changes,
+    /// Files that are there more than once.
+    Duplicates,
 }
 
 /// In the order they are in, as many as fit next to each other in a narrow
@@ -93,7 +99,7 @@ const TABS: [&[(Tab, &str)]; 2] = [
         (Tab::LargestFiles, "Largest files"),
         (Tab::FileTypes, "File types"),
     ],
-    &[(Tab::Changes, "Changes"), (Tab::Found, "Found")],
+    &[(Tab::Changes, "Changes"), (Tab::Duplicates, "Duplicates"), (Tab::Found, "Found")],
 ];
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -115,6 +121,8 @@ struct Question {
     understood: bool,
     /// Where else it would be deleted, if any of it is synced.
     synced: Option<&'static str>,
+    /// Says if it would be every copy of something.
+    last_copies: Option<String>,
 }
 
 struct Running {
@@ -140,15 +148,16 @@ pub struct Results {
     scroll_to: Option<NodeId>,
     highlight: Option<Highlight>,
     search: Search,
-    /// The folder that was being searched and the item found there, after having
-    /// looked at that more closely.
-    came_from: Option<(NodeId, NodeId)>,
+    /// The list, its folder and the item in it, after having looked at that more
+    /// closely.
+    came_from: Option<(Tab, NodeId, NodeId)>,
     tab: Tab,
     /// How each list of items is sorted.
     sorts: [Sort; 3],
     sort_types: (TypesBy, bool),
     lists: Lists,
     comparison: Comparison,
+    copies: Copies,
     treemap: Treemap,
     question: Option<Question>,
     running: Option<Running>,
@@ -167,13 +176,16 @@ pub struct Place {
     /// The earlier scan it is compared with, if that was chosen by the user.
     earlier: Option<u64>,
     sort_changes: (ChangesBy, bool),
+    sort_copies: (CopiesBy, bool),
 }
 
 #[cfg(test)]
 impl Place {
     /// Whether it is the list of largest files in this folder.
     pub fn is_at(&self, folder: &std::path::Path) -> bool {
-        self.folder == folder && self.tab == Tab::LargestFiles
+        // On a Mac, the folder for temporary files is a link.
+        let resolved = |path: &std::path::Path| std::fs::canonicalize(path).unwrap();
+        resolved(&self.folder) == resolved(folder) && self.tab == Tab::LargestFiles
     }
 }
 
@@ -222,6 +234,7 @@ impl Results {
             sort_types: (TypesBy::Size, true),
             lists: Lists::default(),
             comparison: Comparison::default(),
+            copies: Copies::default(),
             treemap: Treemap::default(),
             question: None,
             running: None,
@@ -251,6 +264,7 @@ impl Results {
             sort_types: self.sort_types,
             earlier: self.comparison.chosen,
             sort_changes: self.comparison.sort,
+            sort_copies: self.copies.sort,
         }
     }
 
@@ -266,6 +280,7 @@ impl Results {
         self.search = place.search;
         (self.tab, self.sorts, self.sort_types) = (place.tab, place.sorts, place.sort_types);
         (self.comparison.chosen, self.comparison.sort) = (place.earlier, place.sort_changes);
+        self.copies.sort = place.sort_copies;
     }
 
     /// Shows what went wrong.
@@ -319,6 +334,7 @@ impl Results {
                 self.notice = None;
             }
             Action::Pick(id) => self.pick(settings, id),
+            Action::PickExtras(kept) => self.pick_extras(settings, kept),
             Action::TakeOut(id) => {
                 let text = format!("Took “{}” out. {CTRL}+Z puts it back.", self.name(id));
                 self.notice = Some((text, false));
@@ -353,13 +369,16 @@ impl Results {
             }
             Action::Enter(id) => {
                 let folder = if tree.node(id).is_dir() { id } else { tree.node(id).parent };
-                let matches = self.search.matches().filter(|_| self.tab == Tab::Found);
-                let was_found = matches.is_some_and(|matches| matches.is_match(id));
-                if was_found {
-                    self.came_from = Some((self.folder, id));
+                let is_listed = match (self.tab, self.search.matches()) {
+                    (Tab::Found, Some(matches)) => matches.is_match(id),
+                    (Tab::Duplicates, _) => self.copies.items().contains(&id),
+                    _ => false,
+                };
+                if is_listed {
+                    self.came_from = Some((self.tab, self.folder, id));
                 }
                 (self.selected, self.chosen) = (None, false);
-                if was_found || folder != id {
+                if is_listed || folder != id {
                     self.tab = Tab::Contents;
                 }
                 if folder != id {
@@ -381,14 +400,16 @@ impl Results {
             Action::AskToDelete(items, method) => {
                 self.notice = None;
                 let list = items.len() > 1;
-                let (understood, synced) = (false, None);
-                self.ask(settings, Question { items, list, method, understood, synced });
+                let (understood, synced, last_copies) = (false, None, None);
+                let question = Question { items, list, method, understood, synced, last_copies };
+                self.ask(settings, question);
             }
             Action::Delete => {
                 let Question { items, method, .. } = self.question.take()?;
                 let paths: Vec<PathBuf> = items.iter().map(|&id| tree.path(id)).collect();
                 let owner = Owner::current();
-                let task = Task::spawn(ctx, move || delete::delete(&paths, method, owner));
+                let checks = self.copies.checks(tree, &items);
+                let task = Task::spawn(ctx, move || delete_checked(&paths, method, owner, &checks));
                 self.running = Some(Running { items, method, task });
             }
             Action::Tell(text) => self.notice = Some((text, false)),
@@ -418,7 +439,7 @@ impl Results {
     }
 
     fn search_changed(&mut self) {
-        self.came_from = None;
+        self.came_from = self.came_from.filter(|(tab, ..)| *tab != Tab::Found);
         if self.search.is_on() {
             // Nothing that may be out of sight stays selected.
             (self.selected, self.chosen) = (None, false);
@@ -429,10 +450,10 @@ impl Results {
         }
     }
 
-    /// Goes to what was found, and back to where that was left.
-    fn show_found(&mut self) {
-        self.tab = Tab::Found;
-        if let Some((folder, item)) = self.came_from.take() {
+    /// Goes to a list, and back to where it was left to look at something in it.
+    fn show_tab(&mut self, tab: Tab) {
+        self.tab = tab;
+        if let Some((_, folder, item)) = self.came_from.take_if(|(from, ..)| *from == tab) {
             self.folder = folder;
             self.show_item(item);
         }
@@ -495,7 +516,10 @@ impl Results {
 
     fn describe_undo(&self, undone: &Undone) -> String {
         match undone {
-            Undone::TookOut(id) => format!("Took “{}” out.", self.name(*id)),
+            Undone::TookOut(items) => match items[..] {
+                [id] => format!("Took “{}” out.", self.name(id)),
+                _ => format!("Took {} out.", count_items(items.len())),
+            },
             Undone::PutBack(items) => match items[..] {
                 [id] => format!("“{}” is selected again.", self.name(id)),
                 _ => format!("{} are selected again.", count_items(items.len())),
@@ -519,6 +543,7 @@ impl Results {
         let tree = &self.scan.tree;
         question.items.sort_by_key(|&id| Reverse(tree.node(id).weight(settings.metric)));
         question.synced = question.items.iter().find_map(|&id| delete::synced_with(&tree.path(id)));
+        question.last_copies = self.copies.warning(tree, &question.items);
         self.question = Some(question);
     }
 
@@ -550,12 +575,17 @@ impl Results {
         }
         let text = self.describe_deletion(method, &gone, freed, &failed);
         self.notice = Some((text, !failed.is_empty()));
-        if !gone.is_empty() {
+        let mut changed = !gone.is_empty();
+        for (id, _) in failed.iter().filter(|(_, error)| error == NO_LONGER_A_COPY) {
+            self.copies.forget(*id);
+            changed = true;
+        }
+        if changed {
             self.revision += 1;
             (self.selected, self.chosen) = (None, false);
             self.picked.keep_remaining(&self.scan.tree);
             let exists = |id| self.scan.tree.exists(id);
-            self.came_from = self.came_from.filter(|&(folder, id)| exists(folder) && exists(id));
+            self.came_from = self.came_from.filter(|&(_, folder, id)| exists(folder) && exists(id));
         }
     }
 
@@ -605,6 +635,10 @@ impl Results {
         self.search.refresh(tree, self.revision);
         if self.tab == Tab::Changes {
             self.comparison.refresh(tree, self.folder, self.revision, metric);
+            return;
+        }
+        if self.tab == Tab::Duplicates {
+            self.copies.refresh(tree, self.folder, self.revision, metric);
             return;
         }
         if self.tab == Tab::FileTypes {
@@ -659,6 +693,7 @@ impl Results {
             }
             Tab::FileTypes => &[],
             Tab::Changes => self.comparison.items(),
+            Tab::Duplicates => self.copies.items(),
         }
     }
 
@@ -682,7 +717,7 @@ impl Results {
     fn row_of(&self, id: NodeId) -> Option<NodeId> {
         let tree = &self.scan.tree;
         match self.tab {
-            Tab::LargestFiles => Some(id),
+            Tab::LargestFiles | Tab::Duplicates => Some(id),
             Tab::Found => {
                 let matches = self.search.matches()?;
                 tree.ancestors(id).find(|&id| matches.is_match(id))
@@ -1030,6 +1065,7 @@ impl Results {
                 }
                 Tab::FileTypes => self.types_table(ui),
                 Tab::Changes => self.changes_table(ui, settings, actions),
+                Tab::Duplicates => self.duplicates_table(ui, settings, actions),
             }
         });
     }
@@ -1057,10 +1093,7 @@ impl Results {
                         if (tab != Tab::Found || self.search.is_on())
                             && ui.selectable_label(self.tab == tab, label).clicked()
                         {
-                            match tab {
-                                Tab::Found => self.show_found(),
-                                _ => self.tab = tab,
-                            }
+                            self.show_tab(tab);
                         }
                     }
                 });
@@ -1082,7 +1115,7 @@ impl Results {
             return;
         }
         if self.search.is_on() {
-            self.show_found();
+            self.show_tab(Tab::Found);
         }
         self.refresh_lists(settings.metric);
         let Some(&first) = self.items().first() else { return };
@@ -1299,6 +1332,9 @@ impl Results {
                 Tab::Changes => {
                     self.comparison.grown().map(|(items, count)| (items, Reason::Grown, count))
                 }
+                Tab::Duplicates => {
+                    self.copies.lit().map(|(items, count)| (items, Reason::Duplicate, count))
+                }
                 _ => found(),
             };
             let scene = Scene {
@@ -1502,6 +1538,10 @@ impl Results {
             });
             if question.list {
                 self.question_list(ui, settings, &question.items, actions);
+            }
+            if let Some(warning) = &question.last_copies {
+                ui.add_space(8.0);
+                ui.label(RichText::new(warning).color(palette.danger));
             }
             if let Some(service) = question.synced {
                 let what = if question.items.len() == 1 { "This" } else { "Some of this" };
@@ -1917,7 +1957,7 @@ mod tests {
         harness.run_steps(3);
     }
 
-    fn undo(harness: &mut Harness<'_, State>) {
+    pub fn undo(harness: &mut Harness<'_, State>) {
         harness.key_press_modifiers(CTRL_HELD, Key::Z);
         harness.run_steps(3);
     }

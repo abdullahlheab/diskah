@@ -36,6 +36,51 @@ pub(crate) fn file_size(_: &Folder) -> Option<(u64, u64)> {
     None
 }
 
+/// Opens a file to read it. None if that would download it first, or if it has
+/// other names as well, so that deleting one of them frees nothing.
+pub(crate) fn open_stored(path: &Path) -> io::Result<Option<fs::File>> {
+    #[cfg(target_os = "linux")]
+    use linux::is_online_only;
+    #[cfg(target_os = "macos")]
+    use macos::is_online_only;
+
+    let meta = fs::symlink_metadata(path)?;
+    if !meta.is_file() || meta.nlink() > 1 || is_online_only(&meta) {
+        return Ok(None);
+    }
+    fs::File::open(path).map(Some)
+}
+
+/// Where the system and programs keep their files.
+pub(crate) fn program_folders() -> Vec<PathBuf> {
+    #[cfg(target_os = "linux")]
+    const FOLDERS: (&[&str], &[&str]) = (
+        &[
+            "/bin", "/boot", "/efi", "/etc", "/gnu", "/lib", "/lib32", "/lib64", "/nix", "/opt",
+            "/ostree", "/root", "/run", "/sbin", "/snap", "/sysroot", "/usr", "/var",
+        ],
+        &["snap"],
+    );
+    #[cfg(target_os = "macos")]
+    const FOLDERS: (&[&str], &[&str]) = (
+        &[
+            "/Applications",
+            "/bin",
+            "/cores",
+            "/Library",
+            "/opt",
+            "/private",
+            "/sbin",
+            "/System",
+            "/usr",
+        ],
+        &["Applications", "Library"],
+    );
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let at_home = home.iter().flat_map(|home| FOLDERS.1.iter().map(|name| home.join(name)));
+    FOLDERS.0.iter().map(PathBuf::from).chain(at_home).collect()
+}
+
 pub(crate) struct Folder(PathBuf);
 
 impl Folder {

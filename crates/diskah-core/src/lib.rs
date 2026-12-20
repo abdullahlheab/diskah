@@ -3,9 +3,11 @@
 //! [`scan`] walks a folder in parallel and returns a [`Tree`] with sizes
 //! already added up, and [`rescan`] brings it up to date. [`treemap::Map`] turns
 //! any folder in that tree into rectangles, [`Matches`] finds things in it by
-//! name, and a [`Snapshot`] remembers it to see later what has changed. Nothing
-//! in this crate draws, deletes or modifies anything.
+//! name, [`find_duplicates`] those with the same contents, and a [`Snapshot`]
+//! remembers it to see later what has changed. Nothing in this crate draws,
+//! deletes or modifies anything.
 
+mod duplicates;
 mod format;
 mod kind;
 #[cfg(target_os = "linux")]
@@ -18,6 +20,9 @@ mod sys;
 mod tree;
 pub mod treemap;
 
+pub use duplicates::{
+    Candidate, Comparing, Duplicates, Stage, WORTH_COMPARING, candidates, find_duplicates,
+};
 pub use format::{format_count, format_date, format_size};
 pub use kind::{Kind, KindTotal, Kinds, extension, totals_by_extension};
 pub use scan::{FileTable, Memory, Progress, Scan, ScanError, measure, rescan, scan};

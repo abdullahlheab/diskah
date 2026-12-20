@@ -65,6 +65,7 @@ pub struct Lit<'a> {
 pub enum Reason {
     Searched,
     Grown,
+    Duplicate,
 }
 
 impl Reason {
@@ -73,6 +74,7 @@ impl Reason {
         match self {
             Self::Searched => "Some of what you search for is here.",
             Self::Grown => "Some of what has grown is here.",
+            Self::Duplicate => "Some of these are there twice.",
         }
     }
 }

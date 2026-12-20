@@ -7,7 +7,7 @@ use std::collections::HashSet;
 use std::ffi::{OsStr, OsString};
 use std::mem::offset_of;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
-use std::os::windows::fs::MetadataExt;
+use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::{Path, PathBuf};
 use std::{fs, io, ptr, slice};
@@ -18,13 +18,14 @@ use windows_sys::Win32::Foundation::{
     INVALID_HANDLE_VALUE, NO_ERROR,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    CreateFileW, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS,
-    FILE_ATTRIBUTE_RECALL_ON_OPEN, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS,
-    FILE_FLAG_OPEN_REPARSE_POINT, FILE_ID_BOTH_DIR_INFO, FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES,
-    FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_STANDARD_INFO,
-    FileIdBothDirectoryInfo, FileStandardInfo, GetCompressedFileSizeW,
-    GetFileInformationByHandleEx, GetVolumeInformationW, GetVolumePathNameW, INVALID_FILE_SIZE,
-    OPEN_EXISTING,
+    BY_HANDLE_FILE_INFORMATION, CreateFileW, FILE_ATTRIBUTE_DIRECTORY,
+    FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS, FILE_ATTRIBUTE_RECALL_ON_OPEN,
+    FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_NO_RECALL,
+    FILE_FLAG_OPEN_REPARSE_POINT, FILE_FLAG_SEQUENTIAL_SCAN, FILE_ID_BOTH_DIR_INFO,
+    FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ,
+    FILE_SHARE_WRITE, FILE_STANDARD_INFO, FileIdBothDirectoryInfo, FileStandardInfo,
+    GetCompressedFileSizeW, GetFileInformationByHandle, GetFileInformationByHandleEx,
+    GetVolumeInformationW, GetVolumePathNameW, INVALID_FILE_SIZE, OPEN_EXISTING,
 };
 
 use self::journal::Journal;
@@ -45,6 +46,32 @@ pub(crate) fn absolute(path: &Path) -> io::Result<PathBuf> {
         return Ok(PathBuf::from(format!(r"{drive}\")));
     }
     std::path::absolute(path)
+}
+
+/// Opens a file to read it. None if that would download it first, or if it has
+/// other names as well, so that deleting one of them frees nothing.
+pub(crate) fn open_stored(path: &Path) -> io::Result<Option<fs::File>> {
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(FILE_FLAG_OPEN_NO_RECALL | FILE_FLAG_SEQUENTIAL_SCAN)
+        .open(path)?;
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: the handle is valid, and the system fills in all of `info`.
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &raw mut info) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let elsewhere = FILE_ATTRIBUTE_DIRECTORY
+        | FILE_ATTRIBUTE_RECALL_ON_OPEN
+        | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS;
+    let is_stored = info.dwFileAttributes & elsewhere == 0 && info.nNumberOfLinks <= 1;
+    Ok(is_stored.then_some(file))
+}
+
+/// Where the system and programs keep their files. Those that have the same
+/// name everywhere are left to the caller.
+pub(crate) fn program_folders() -> Vec<PathBuf> {
+    let variables = ["SystemRoot", "ProgramFiles", "ProgramFiles(x86)", "ProgramData"];
+    variables.iter().filter_map(std::env::var_os).map(PathBuf::from).collect()
 }
 
 /// A folder path in `\\?\` form, which has no 260-character limit.

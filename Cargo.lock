@@ -852,6 +852,7 @@ dependencies = [
  "miniz_oxide 0.9.1",
  "rayon",
  "serde",
+ "sha2",
  "tempfile",
  "unicode-normalization",
  "windows-sys 0.61.2",
