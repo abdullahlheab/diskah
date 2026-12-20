@@ -23,6 +23,7 @@ jobs:
           - { name: Windows, os: windows-latest }
           - { name: macOS, os: macos-latest }
           - { name: Linux, os: ubuntu-latest }
+          - { name: Linux on ARM, os: ubuntu-24.04-arm }
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7

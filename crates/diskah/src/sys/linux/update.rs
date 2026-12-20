@@ -12,7 +12,10 @@ pub use crate::sys::unix::update::get;
 use crate::sys::unix::update::start_after_closing;
 
 /// What the release workflow calls the app for this system.
-pub const INSTALLER: &str = "diskah-linux-x86_64.AppImage";
+pub const INSTALLER: &str = match cfg!(target_arch = "aarch64") {
+    true => "diskah-linux-aarch64.AppImage",
+    false => "diskah-linux-x86_64.AppImage",
+};
 
 /// The file this app was started from, if it is an AppImage.
 fn app() -> Option<PathBuf> {

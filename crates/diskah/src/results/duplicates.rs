@@ -401,8 +401,8 @@ impl Results {
         self.notice = Some((text, false));
     }
 
-    /// As if they had been found.
-    #[cfg(test)]
+    /// As if they had been found, for the pictures.
+    #[cfg(all(test, windows))]
     pub fn show_copies(&mut self, mut groups: Vec<Vec<NodeId>>) {
         groups.iter_mut().for_each(|group| best_first(&self.scan.tree, group));
         let since = SystemTime::now();

@@ -43,7 +43,7 @@ jobs:
       - uses: actions/checkout@v7
       - run: rustup update stable && rustup default stable
       - run: cargo test --workspace --locked
-      - run: cargo build --release --locked
+      - run: cargo build --release --locked -p diskah -p diskah-cli
 
       - name: Make the installer, and one that claims to be older to update from
         run: |
@@ -60,10 +60,17 @@ jobs:
           ./installer/windows/test.ps1 -Old output\old\diskah-setup.exe -OldVersion 0.0.1
           -New output\new\diskah-setup.exe -NewVersion $env:VERSION
 
+      - name: Pack the terminal version
+        run: |
+          Copy-Item LICENSE output\LICENSE.txt
+          Compress-Archive target\release\diskah-cli.exe, output\LICENSE.txt output\new\diskah-cli-windows.zip
+      - run: installer/terminal/test.sh output/new/diskah-cli-windows.zip
+        shell: bash
+
       - uses: actions/upload-artifact@v7
         with:
           name: download-windows
-          path: output/new/diskah-setup.exe
+          path: output/new
           if-no-files-found: error
 
   mac:
@@ -80,8 +87,11 @@ jobs:
       - run: cargo test --workspace --locked
       - name: Build for both kinds of Mac
         run: |
-          cargo build --release --locked --target aarch64-apple-darwin --target x86_64-apple-darwin
-          lipo -create -output target/diskah target/{aarch64,x86_64}-apple-darwin/release/diskah
+          cargo build --release --locked -p diskah -p diskah-cli \
+            --target aarch64-apple-darwin --target x86_64-apple-darwin
+          for program in diskah diskah-cli; do
+            lipo -create -output target/$program target/{aarch64,x86_64}-apple-darwin/release/$program
+          done
 
       - name: Make the disk image, and one that claims to be older to update from
         run: |
@@ -94,6 +104,14 @@ jobs:
           installer/mac/test.sh output/old/diskah-mac.dmg output/new/diskah-mac.dmg
           "$VERSION" output/pictures
 
+      - name: Pack the terminal version
+        run: |
+          codesign --force --sign - target/diskah-cli
+          # Without the second files in which a Mac keeps what others cannot store.
+          COPYFILE_DISABLE=1 tar --uid 0 --gid 0 -czf output/new/diskah-cli-mac.tar.gz \
+            -C target diskah-cli -C .. LICENSE
+      - run: installer/terminal/test.sh output/new/diskah-cli-mac.tar.gz
+
       - uses: actions/upload-artifact@v7
         if: always()
         with:
@@ -102,14 +120,21 @@ jobs:
       - uses: actions/upload-artifact@v7
         with:
           name: download-mac
-          path: output/new/diskah-mac.dmg
+          path: output/new
           if-no-files-found: error
 
   linux:
-    name: Linux
+    name: Linux (${{ matrix.kind }})
     needs: version
-    # What is built here also runs on all newer systems, but not on older ones.
-    runs-on: ubuntu-22.04
+    strategy:
+      matrix:
+        # What is built here also runs on all newer systems, but not on older ones.
+        include:
+          - { kind: x86_64, os: ubuntu-22.04 }
+          - { kind: aarch64, os: ubuntu-22.04-arm }
+    runs-on: ${{ matrix.os }}
+    env:
+      KIND: ${{ matrix.kind }}
     steps:
       - uses: actions/checkout@v7
       - run: rustup update stable && rustup default stable
@@ -122,23 +147,32 @@ jobs:
           sudo apt-get install --yes --no-install-recommends squashfs-tools fuse3 \
             xvfb xdotool imagemagick mesa-vulkan-drivers libgl1-mesa-dri libegl1 \
             libxkbcommon-x11-0 libxcursor1 libxi6 libxrandr2
-      - run: installer/linux/build.sh target/release/diskah output/new/diskah-linux-x86_64.AppImage
+      - run: installer/linux/build.sh target/release/diskah "output/new/diskah-linux-$KIND.AppImage"
 
       - name: Run and update
         timeout-minutes: 10
         run: >
           xvfb-run --auto-servernum --server-args="-screen 0 1280x800x24"
-          installer/linux/test.sh output/new/diskah-linux-x86_64.AppImage output/pictures
+          installer/linux/test.sh "output/new/diskah-linux-$KIND.AppImage" output/pictures
+
+      - name: Build and pack the terminal version
+        run: |
+          # It brings its own C library, so that it also runs on old systems.
+          rustup target add "$KIND-unknown-linux-musl"
+          cargo build --release --locked -p diskah-cli --target "$KIND-unknown-linux-musl"
+          tar --owner=0 --group=0 -czf "output/new/diskah-cli-linux-$KIND.tar.gz" \
+            -C "target/$KIND-unknown-linux-musl/release" diskah-cli -C "$PWD" LICENSE
+      - run: installer/terminal/test.sh "output/new/diskah-cli-linux-$KIND.tar.gz"
 
       - uses: actions/upload-artifact@v7
         if: always()
         with:
-          name: pictures-linux
+          name: pictures-linux-${{ matrix.kind }}
           path: output/pictures
       - uses: actions/upload-artifact@v7
         with:
-          name: download-linux
-          path: output/new/diskah-linux-x86_64.AppImage
+          name: download-linux-${{ matrix.kind }}
+          path: output/new
           if-no-files-found: error
 
   publish:
@@ -164,4 +198,5 @@ jobs:
           # Copies of diskah out there look for exactly these names.
           gh release create "$GITHUB_REF_NAME" --verify-tag \
             --title "diskah ${GITHUB_REF_NAME#v}" --notes-from-tag \
-            downloads/{diskah-setup.exe,diskah-mac.dmg,diskah-linux-x86_64.AppImage}
+            downloads/{diskah-setup.exe,diskah-mac.dmg,diskah-linux-{x86_64,aarch64}.AppImage} \
+            downloads/diskah-cli-{windows.zip,mac.tar.gz,linux-{x86_64,aarch64}.tar.gz}

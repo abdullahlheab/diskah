@@ -3,7 +3,8 @@
 #
 #   installer/linux/build.sh target/release/diskah output/diskah-linux-x86_64.AppImage
 #
-# Needs curl and mksquashfs. An AppImage is a small program, the runtime, with
+# The program has to be for the kind of computer this runs on. Needs curl and
+# mksquashfs. An AppImage is a small program, the runtime, with
 # a compressed folder attached, which it shows the app as if it were a drive.
 set -euo pipefail
 
@@ -14,9 +15,14 @@ root=$here/../..
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 
-# To use a newer one, change all three after looking at what is new in it.
-runtime=https://github.com/AppImage/type2-runtime/releases/download/20251108/runtime-x86_64
-checksum=2fca8b443c92510f1483a883f60061ad09b46b978b2631c807cd873a47ec260d
+# To use a newer one, change all of this after looking at what is new in it.
+kind=$(uname -m)
+runtime=https://github.com/AppImage/type2-runtime/releases/download/20251108/runtime-$kind
+case $kind in
+  x86_64) checksum=2fca8b443c92510f1483a883f60061ad09b46b978b2631c807cd873a47ec260d ;;
+  aarch64) checksum=00cbdfcf917cc6c0ff6d3347d59e0ca1f7f45a6df1a428a0d6d8a78664d87444 ;;
+  *) echo "Not prepared for $kind"; exit 1 ;;
+esac
 curl --fail --silent --show-error --location --retry 3 --output "$work/runtime" "$runtime"
 echo "$checksum  $work/runtime" | sha256sum --check --quiet
 
