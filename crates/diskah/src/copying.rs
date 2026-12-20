@@ -553,7 +553,7 @@ mod tests {
             let dir = files(&[("from/dir/good", "1"), ("from/dir/bad", "2"), ("to/", "")]);
             let path = |name: &str| dir.path().join(name);
             let bad = path("from/dir/bad");
-            fs::set_permissions(&bad, fs::Permissions::from_mode(0)).unwrap();
+            fs::set_permissions(&bad, fs::Permissions::from_mode(0o000)).unwrap();
             symlink("good", path("from/dir/link")).unwrap();
             if File::open(&bad).is_ok() {
                 // An administrator can read it anyway.
