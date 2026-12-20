@@ -157,11 +157,12 @@ jobs:
 
       - name: Build and pack the terminal version
         run: |
-          # It brings its own C library, so that it also runs on old systems.
-          rustup target add "$KIND-unknown-linux-musl"
-          cargo build --release --locked -p diskah-cli --target "$KIND-unknown-linux-musl"
+          # It brings its C library along, so that it also runs on old systems.
+          # With musl, the usual choice for that, scans take three times as long.
+          RUSTFLAGS="-C target-feature=+crt-static" cargo build --release --locked \
+            -p diskah-cli --target "$KIND-unknown-linux-gnu"
           tar --owner=0 --group=0 -czf "output/new/diskah-cli-linux-$KIND.tar.gz" \
-            -C "target/$KIND-unknown-linux-musl/release" diskah-cli -C "$PWD" LICENSE
+            -C "target/$KIND-unknown-linux-gnu/release" diskah-cli -C "$PWD" LICENSE
       - run: installer/terminal/test.sh "output/new/diskah-cli-linux-$KIND.tar.gz"
 
       - uses: actions/upload-artifact@v7
