@@ -7,6 +7,8 @@ use eframe::egui::{self, Align, Layout, RichText, Ui};
 use crate::home::{self, Home, ListDrives, usage_bar};
 use crate::scans::{Running, Scans, State};
 use crate::settings::{self, Settings};
+use crate::sys::admin;
+use crate::task::Task;
 use crate::update::{self, Updates};
 use crate::{drives, results, theme};
 
@@ -18,8 +20,19 @@ pub struct App {
     scans: Scans,
     /// The scan on the screen, or else it is the start screen.
     open: Option<PathBuf>,
+    administrator: Administrator,
     #[cfg(target_os = "macos")]
     ctrl_click: CtrlClick,
+}
+
+/// Starting again with administrator rights.
+#[derive(Default)]
+enum Administrator {
+    #[default]
+    No,
+    Wanted,
+    /// Until the user has agreed or not.
+    Asking(Task<Result<bool, String>>),
 }
 
 impl App {
@@ -41,11 +54,12 @@ impl App {
             home,
             scans: Scans::default(),
             open: None,
+            administrator: Administrator::No,
             #[cfg(target_os = "macos")]
             ctrl_click: CtrlClick::default(),
         };
         match folder {
-            Some(folder) => app.scan(ctx, folder),
+            Some(folder) => app.scan(ctx, folder, true),
             None => app.go_home(ctx, None),
         }
         app
@@ -63,15 +77,32 @@ impl App {
                 self.settings.remember(&folder);
                 self.open = Some(folder);
             }
-            Some(State::Stopped | State::Failed(_)) | None => self.scan(ctx, folder),
+            Some(State::Stopped | State::Failed(_)) | None => self.scan(ctx, folder, true),
         }
     }
 
-    fn scan(&mut self, ctx: &egui::Context, folder: PathBuf) {
+    /// Unless `everything` is to be read, only looks at what changed since an
+    /// earlier scan.
+    fn scan(&mut self, ctx: &egui::Context, folder: PathBuf, everything: bool) {
         self.settings.remember(&folder);
         let drive = self.home.drive(&folder).cloned().or_else(|| drives::at(&folder));
-        self.scans.start(ctx, folder.clone(), drive);
+        self.scans.replace(ctx, folder.clone(), drive, everything);
         self.open = Some(folder);
+    }
+
+    /// The last step of starting again as administrator, if it was agreed to.
+    fn finish_restart(&mut self, ctx: &egui::Context) {
+        let Administrator::Asking(task) = &self.administrator else { return };
+        let Some(result) = task.poll() else { return };
+        self.administrator = Administrator::No;
+        match result {
+            Ok(true) => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+            Ok(false) => {}
+            Err(error) => match self.open.as_ref().and_then(|open| self.scans.get_mut(open)) {
+                Some(State::Ready { results, .. }) => results.complain(error),
+                _ => self.home.complain(error),
+            },
+        }
     }
 
     /// Goes home if the scan on the screen came to nothing.
@@ -88,10 +119,17 @@ impl App {
         }
     }
 
+    fn want_administrator(&mut self) {
+        if matches!(self.administrator, Administrator::No) {
+            self.administrator = Administrator::Wanted;
+        }
+    }
+
     fn show(&mut self, ui: &mut Ui) {
         let ctx = ui.ctx().clone();
         self.scans.pick_up();
         self.leave_failed(&ctx);
+        self.finish_restart(&ctx);
         if let Some(folder) = self.open.clone() {
             match self.scans.get_mut(&folder) {
                 Some(State::Running(running)) => match show_running(ui, &folder, running) {
@@ -104,7 +142,10 @@ impl App {
                 },
                 Some(State::Ready { results, .. }) => match results.show(ui, &self.settings) {
                     Some(results::Exit::Home) => self.go_home(&ctx, None),
-                    Some(results::Exit::Rescan) => self.scan(&ctx, folder),
+                    Some(results::Exit::Rescan { everything }) => {
+                        self.scan(&ctx, folder, everything);
+                    }
+                    Some(results::Exit::Administrator) => self.want_administrator(),
                     Some(results::Exit::OpenSettings) => self.settings_open = true,
                     None => {}
                 },
@@ -114,6 +155,7 @@ impl App {
             match self.home.show(ui, &self.settings, &mut self.scans) {
                 Some(home::Action::Open(folder)) => self.open(&ctx, folder),
                 Some(home::Action::OpenSettings) => self.settings_open = true,
+                Some(home::Action::Administrator) => self.want_administrator(),
                 None => {}
             }
         }
@@ -133,8 +175,18 @@ impl App {
 }
 
 impl eframe::App for App {
-    fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut Ui, frame: &mut eframe::Frame) {
         self.show(ui);
+        if matches!(self.administrator, Administrator::Wanted) {
+            // The other one starts with what is saved.
+            if let Some(storage) = frame.storage_mut() {
+                self.save(storage);
+                storage.flush();
+            }
+            let folder = self.open.clone();
+            let restart = move || admin::restart(folder.as_deref());
+            self.administrator = Administrator::Asking(Task::spawn(ui.ctx(), restart));
+        }
     }
 
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
@@ -332,6 +384,54 @@ mod tests {
         harness.run_steps(1);
         wait(&mut harness, |app| is_ready(app, &first));
         assert!(scanned_at(harness.state(), &first) > before);
+    }
+
+    #[test]
+    fn rescanning_shows_what_changed_in_the_same_place() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("videos");
+        std::fs::create_dir(&folder).unwrap();
+        std::fs::write(folder.join("old.mp4"), vec![1; 300_000]).unwrap();
+        let path = dir.path().to_owned();
+        let mut harness = harness(Vec::new(), Some(path.clone()));
+        let is_ready = |app: &App| matches!(app.scans.get(&path), Some(State::Ready { .. }));
+        wait(&mut harness, is_ready);
+        for key in [egui::Key::ArrowDown, egui::Key::Enter] {
+            harness.key_press(key);
+            harness.run_steps(2);
+        }
+        harness.get_by_label("Largest files").click();
+        harness.run_steps(2);
+
+        for (modifiers, name) in
+            [(egui::Modifiers::NONE, "quick.mp4"), (egui::Modifiers::SHIFT, "full.mp4")]
+        {
+            std::fs::write(folder.join(name), vec![1; 300_000]).unwrap();
+            harness.key_press_modifiers(modifiers, egui::Key::F5);
+            harness.run_steps(2);
+            wait(&mut harness, is_ready);
+            assert!(harness.query_all_by_label_contains(name).count() > 0, "{name}");
+            let Some(State::Ready { results, .. }) = harness.state().scans.get(&path) else {
+                unreachable!();
+            };
+            let place = results.place();
+            assert!(place.is_at(&folder), "{name}");
+        }
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn restarting_as_administrator_is_offered_where_it_helps() {
+        let mut harness = harness(Vec::new(), None);
+        harness.run_steps(2);
+        let button = harness.query_by_label("Restart as administrator");
+        assert_eq!(button.is_some(), admin::can_restart());
+        if let Some(button) = button {
+            button.click();
+            harness.run_steps(2);
+            // The rest happens in a real window only.
+            assert!(matches!(harness.state().administrator, Administrator::Wanted));
+        }
     }
 
     #[test]

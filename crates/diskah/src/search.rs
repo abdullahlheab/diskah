@@ -35,6 +35,16 @@ pub struct Search {
 }
 
 impl Search {
+    /// The same for another tree.
+    pub fn without_matches(&self) -> Self {
+        Self {
+            text: self.text.clone(),
+            query: self.query.clone(),
+            revision: self.revision,
+            ..Self::default()
+        }
+    }
+
     pub fn is_on(&self) -> bool {
         !self.query.is_empty()
     }

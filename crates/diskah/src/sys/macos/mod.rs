@@ -6,6 +6,8 @@ pub mod hidden;
 pub mod shell;
 pub mod update;
 
+pub use crate::sys::unix::admin;
+
 use std::path::PathBuf;
 
 use eframe::egui::{Key, Modifiers};
@@ -21,6 +23,8 @@ pub const CTRL_KEYS: [Key; 2] = [Key::SuperLeft, Key::SuperRight];
 pub const CTRL_HELD: Modifiers =
     Modifiers { alt: false, ctrl: false, shift: false, mac_cmd: true, command: true };
 pub const RESCAN_KEY: &str = "Cmd+R";
+/// For reading everything again, where a rescan does not always do that.
+pub const FULL_RESCAN_KEY: Option<&str> = None;
 
 /// What helps if folders could not be read.
 pub const MORE_ACCESS: &str = "Allowing diskah Full Disk Access in System Settings › Privacy & \

@@ -27,6 +27,7 @@ use eframe::egui;
 
 fn main() -> eframe::Result {
     std::thread::spawn(update::clean_up);
+    sys::admin::prepare();
     let folder = std::env::args_os().nth(1).map(PathBuf::from);
     let drives = Arc::new(drives::list);
     // A Mac app brings its icon along, in the shape that fits there.

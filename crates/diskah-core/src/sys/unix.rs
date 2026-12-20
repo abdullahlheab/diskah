@@ -1,12 +1,39 @@
+use std::collections::HashSet;
 use std::ffi::OsStr;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::{fs, io};
 
-use crate::tree::{Entry, Flags, Listing};
+use crate::scan::{FileTable, Progress};
+use crate::tree::{Entry, Flags, Listing, Tree};
 
 pub(crate) fn absolute(path: &Path) -> io::Result<PathBuf> {
     fs::canonicalize(path)
+}
+
+/// Only Windows has one that can be read.
+pub(crate) fn read_file_table(_: &Path, _: &Progress) -> Option<(Tree, FileTable)> {
+    None
+}
+
+/// Neither macOS nor Linux keeps a list of changes that any program can read.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Moment {}
+
+pub(crate) fn now(_: &Folder) -> Option<Moment> {
+    None
+}
+
+pub(crate) fn changes_since(_: &Folder, then: Moment) -> Option<HashSet<u64>> {
+    match then {}
+}
+
+/// Sizes are always right here.
+pub(crate) fn correct(_: &Folder, _: &Volume, _: &mut Listing) {}
+
+/// Nobody needs to ask for the same reason.
+pub(crate) fn file_size(_: &Folder) -> Option<(u64, u64)> {
+    None
 }
 
 pub(crate) struct Folder(PathBuf);

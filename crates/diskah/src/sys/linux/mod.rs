@@ -7,6 +7,8 @@ pub mod shell;
 mod trash;
 pub mod update;
 
+pub use crate::sys::unix::admin;
+
 use std::io;
 use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
@@ -25,6 +27,8 @@ pub const CTRL_KEYS: [Key; 2] = [Key::ControlLeft, Key::ControlRight];
 pub const CTRL_HELD: Modifiers =
     Modifiers { alt: false, ctrl: true, shift: false, mac_cmd: false, command: true };
 pub const RESCAN_KEY: &str = "F5";
+/// For reading everything again, where a rescan does not always do that.
+pub const FULL_RESCAN_KEY: Option<&str> = None;
 
 /// What helps if folders could not be read.
 pub const MORE_ACCESS: &str = "Most of them belong to the system or to other people.";

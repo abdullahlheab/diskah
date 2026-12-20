@@ -1,5 +1,6 @@
 //! What macOS and Linux have in common.
 
+pub mod admin;
 pub mod delete;
 pub mod hidden;
 pub mod update;

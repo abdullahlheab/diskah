@@ -69,7 +69,9 @@ fn tree() -> Tree {
         ("Video calls", 1.1),
     ];
     let apps = apps.map(|(name, gb)| (name.to_owned(), (gb * GB) as u64)).to_vec();
-    tree.add_hidden(&hidden::divide((36.0 * GB) as u64, apps, (1.6 * GB) as u64).unwrap());
+    let index = (1.6 * GB) as u64;
+    let known = hidden::Known { apps, index, restore_points: None };
+    tree.add_hidden(&hidden::divide((36.0 * GB) as u64, known).unwrap());
     for (i, id) in (0..).zip(tree.largest_files(ROOT, Metric::Logical, 10_000)) {
         let days_ago = i * 7919 % 900;
         tree.set_modified(id, 1_780_000_000 - days_ago * 86_400);
@@ -78,12 +80,8 @@ fn tree() -> Tree {
 }
 
 fn results(theme: Theme) -> Harness<'static, Results> {
-    let scan = Scan {
-        tree: tree(),
-        elapsed: Duration::from_millis(340),
-        unreadable: Vec::new(),
-        folder_lists: 0,
-    };
+    let mut scan = Scan::of(tree());
+    scan.elapsed = Duration::from_millis(340);
     let mut harness = Harness::builder()
         .with_size([1280.0, 780.0])
         .with_pixels_per_point(1.5)

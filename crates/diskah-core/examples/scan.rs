@@ -4,7 +4,7 @@
 
 use std::path::PathBuf;
 
-use diskah_core::{Metric, Progress, ROOT, format_count, format_size, scan};
+use diskah_core::{Metric, Progress, ROOT, format_count, format_size, rescan, scan};
 
 fn main() {
     let path = std::env::args_os().nth(1).map_or_else(|| PathBuf::from("."), PathBuf::from);
@@ -23,6 +23,15 @@ fn main() {
     println!("  folders     {}", format_count(progress.folders()));
     println!("  unreadable  {}", format_count(result.unreadable.len() as u64));
     println!("  time        {:.2?}", result.elapsed);
+    if let Some(table) = &result.file_table {
+        println!("  file index  {}", format_size(table.index));
+        println!("  restore     {}", format_size(table.restore_points));
+    }
+    if result.memory.is_some()
+        && let Ok(again) = rescan(tree, result.memory.as_ref(), &Progress::default())
+    {
+        println!("  time again  {:.2?}", again.elapsed);
+    }
 
     let mut children: Vec<_> = tree.children(ROOT).collect();
     children.sort_unstable_by_key(|&id| std::cmp::Reverse(tree.node(id).weight(Metric::OnDisk)));

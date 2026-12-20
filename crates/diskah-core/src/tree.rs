@@ -1,5 +1,5 @@
 use std::cmp::Reverse;
-use std::collections::BinaryHeap;
+use std::collections::{BinaryHeap, HashMap};
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
@@ -45,6 +45,11 @@ impl Flags {
 
     pub(crate) fn insert(&mut self, other: Flags) {
         self.0 |= other.0;
+    }
+
+    /// Without what only became clear later on in a scan.
+    pub(crate) fn as_listed(self) -> Flags {
+        Flags(self.0 & (Self::DIR.0 | Self::LINK.0 | Self::ONLINE_ONLY.0))
     }
 
     pub(crate) fn is_file(self) -> bool {
@@ -161,6 +166,12 @@ pub struct Tree {
     hidden: Option<NodeId>,
 }
 
+impl Default for Tree {
+    fn default() -> Self {
+        Self::new(PathBuf::new())
+    }
+}
+
 impl Tree {
     pub(crate) fn new(root_path: PathBuf) -> Self {
         let root = Node {
@@ -210,12 +221,20 @@ impl Tree {
         self.nodes[id as usize].flags.insert(flags);
     }
 
-    /// Counts each hard-linked file once. `links` maps file ids to nodes.
+    /// For a file, before anything is added up.
+    pub(crate) fn set_size(&mut self, id: NodeId, (size, allocated): (u64, u64)) {
+        let node = &mut self.nodes[id as usize];
+        (node.size, node.allocated) = (size, allocated);
+    }
+
+    /// Counts each hard-linked file once. `links` maps file ids to nodes, and is
+    /// sorted.
     ///
     /// The name closest to the root keeps the size, so the result does not
-    /// depend on the order the scan happened to visit folders in.
-    pub(crate) fn count_links_once(&mut self, mut links: Vec<(u64, NodeId)>) {
-        links.sort_unstable();
+    /// depend on the order the scan happened to visit folders in. Returns the
+    /// space of the others, which is zero from then on.
+    pub(crate) fn count_links_once(&mut self, links: &[(u64, NodeId)]) -> HashMap<NodeId, u64> {
+        let mut shared = HashMap::new();
         for group in links.chunk_by(|a, b| a.0 == b.0).filter(|group| group.len() > 1) {
             let owner = group
                 .iter()
@@ -224,11 +243,12 @@ impl Tree {
             for &(_, id) in group {
                 if Some(id) != owner {
                     let node = &mut self.nodes[id as usize];
-                    node.allocated = 0;
+                    shared.insert(id, std::mem::take(&mut node.allocated));
                     node.flags.insert(Flags::EXTRA_LINK);
                 }
             }
         }
+        shared
     }
 
     /// Adds every node's size to its parent's, and passes on the latest change.
@@ -555,7 +575,7 @@ pub(crate) mod tests {
         listing.push("far".as_ref(), entry(100, Flags::default()));
         let far = tree.append(first, &listing);
 
-        tree.count_links_once(vec![(7, far), (7, first + 1)]);
+        tree.count_links_once(&[(7, first + 1), (7, far)]);
         tree.add_up();
         assert_eq!(tree.node(ROOT).allocated, 100);
         assert_eq!(tree.node(ROOT).size, 200);

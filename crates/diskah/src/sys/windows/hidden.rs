@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use diskah_core::{
-    Flags, Hidden, HiddenSpace, NodeId, Progress, ROOT, Scan, ScanError, Tree, measure,
+    FileTable, Flags, Hidden, HiddenSpace, NodeId, Progress, ROOT, Scan, ScanError, Tree, measure,
 };
 use windows::Management::Deployment::{PackageManager, PackageTypes};
 use windows::Win32::Foundation::HANDLE;
@@ -25,7 +25,15 @@ use crate::drives::Drive;
 const ALL: &str = "Hidden by Windows";
 const APPS: &str = "Microsoft Store apps";
 const INDEX: &str = "File index";
+const RESTORE_POINTS: &str = "Restore points";
+/// What is left as long as folders are blocked.
 const REST: &str = "Restore points and blocked folders";
+/// What is left once every file was seen.
+const RESERVED: &str = "Reserved by Windows";
+
+/// The space that each Store app takes, by its folder. Their folders are not
+/// changed but replaced, so this is never outdated.
+pub type Measured = HashMap<PathBuf, u64>;
 
 /// What a hidden item is, in a sentence or two.
 pub fn explain(tree: &Tree, id: NodeId) -> &'static str {
@@ -35,9 +43,15 @@ pub fn explain(tree: &Tree, id: NodeId) -> &'static str {
          Settings."
     } else if is(INDEX) {
         "The drive's own list of all its files and folders. It cannot be deleted."
+    } else if is(RESTORE_POINTS) {
+        "Earlier states of this drive that Windows can go back to. To delete them, search for \
+         “restore point” in the Start menu and choose Configure."
     } else if is(REST) {
-        "What is left of the used space. Windows does not say how much is restore points and how \
-         much is in folders that only administrators may read."
+        "What is left of the used space. Windows only tells administrators how much is restore \
+         points, and what is in the folders that are closed to others."
+    } else if is(RESERVED) {
+        "Counts as used, but not by any file. Windows sets space aside so that its updates do not \
+         run out of it."
     } else {
         "In use on this drive, but out of reach for normal programs."
     }
@@ -47,25 +61,51 @@ pub fn explain(tree: &Tree, id: NodeId) -> &'static str {
 ///
 /// Does nothing for drives where used space says little about the files that
 /// can be seen, such as network drives.
-pub fn add(scan: &mut Scan, drive: &Drive, progress: &Progress) -> Result<(), ScanError> {
+///
+/// Takes and returns what is known about the apps on it from an earlier scan,
+/// since measuring them can take longer than everything else.
+pub fn add(
+    scan: &mut Scan,
+    drive: &Drive,
+    measured: &Measured,
+    progress: &Progress,
+) -> Result<Measured, ScanError> {
     let started = Instant::now();
-    let Some(file_table) = file_table_size(&drive.path) else { return Ok(()) };
-    let apps = store_apps(&scan.tree, progress)?;
     let gap = drive.used().saturating_sub(scan.tree.node(ROOT).allocated);
-    if let Some(hidden) = divide(gap, apps, file_table + scan.folder_lists) {
+    let (known, measured) = if let Some(FileTable { index, restore_points }) = scan.file_table {
+        let restore_points = Some(restore_points);
+        (Known { apps: Vec::new(), index, restore_points }, Measured::new())
+    } else {
+        let Some(file_table) = file_table_size(&drive.path) else { return Ok(Measured::new()) };
+        let (apps, measured) = store_apps(&scan.tree, measured, progress)?;
+        (Known { apps, index: file_table + scan.folder_lists, restore_points: None }, measured)
+    };
+    if let Some(hidden) = divide(gap, known) {
         scan.tree.add_hidden(&hidden);
     }
     scan.elapsed += started.elapsed();
-    Ok(())
+    Ok(measured)
+}
+
+/// The parts of the space not seen that have a name.
+#[derive(Default)]
+pub struct Known {
+    /// Name and size of each app that the scan could not see.
+    pub apps: Vec<(String, u64)>,
+    pub index: u64,
+    /// Only known once everything else is, too.
+    pub restore_points: Option<u64>,
 }
 
 /// Splits up the space not seen. Files keep changing during a scan, so the
 /// known parts can come out slightly larger than the gap.
-pub fn divide(gap: u64, apps: Vec<(String, u64)>, index: u64) -> Option<Hidden> {
+pub fn divide(gap: u64, Known { apps, index, restore_points }: Known) -> Option<Hidden> {
     if gap == 0 {
         return None;
     }
-    let known = index + apps.iter().map(|(_, size)| size).sum::<u64>();
+    let known: u64 = apps.iter().map(|(_, size)| size).sum();
+    let known = known + index + restore_points.unwrap_or(0);
+    let rest = (if restore_points.is_some() { RESERVED } else { REST }, gap.saturating_sub(known));
     let part = |name: String, size| Hidden { name, space: HiddenSpace::Bytes(size) };
 
     let mut parts = Vec::new();
@@ -73,7 +113,7 @@ pub fn divide(gap: u64, apps: Vec<(String, u64)>, index: u64) -> Option<Hidden> 
         let apps = apps.into_iter().map(|(name, size)| part(name, size)).collect();
         parts.push(Hidden { name: APPS.to_owned(), space: HiddenSpace::Parts(apps) });
     }
-    for (name, size) in [(INDEX, index), (REST, gap.saturating_sub(known))] {
+    for (name, size) in [(RESTORE_POINTS, restore_points.unwrap_or(0)), (INDEX, index), rest] {
         if size > 0 {
             parts.push(part(name.to_owned(), size));
         }
@@ -117,7 +157,11 @@ fn file_table_size(root: &Path) -> Option<u64> {
 ///
 /// Windows does not let anyone list the folder that holds them, but does tell
 /// where the current user's apps are, and those can be read one by one.
-fn store_apps(tree: &Tree, progress: &Progress) -> Result<Vec<(String, u64)>, ScanError> {
+fn store_apps(
+    tree: &Tree,
+    measured: &Measured,
+    progress: &Progress,
+) -> Result<(Vec<(String, u64)>, Measured), ScanError> {
     // Without the list, these apps end up in what is left.
     let mut apps = installed_apps().unwrap_or_default();
     let mut closed = HashMap::new();
@@ -129,9 +173,17 @@ fn store_apps(tree: &Tree, progress: &Progress) -> Result<Vec<(String, u64)>, Sc
         // Games can be links to folders that were scanned already.
         unseen && fs::symlink_metadata(path).is_ok_and(|meta| meta.is_dir())
     });
-    let (names, folders): (Vec<String>, Vec<PathBuf>) = apps.into_iter().unzip();
-    let sizes = measure(&folders, progress)?;
-    Ok(names.into_iter().zip(sizes).filter(|&(_, size)| size > 0).collect())
+    let is_new = |folder: &PathBuf| !measured.contains_key(folder);
+    let new: Vec<PathBuf> = apps.iter().map(|(_, folder)| folder.clone()).filter(is_new).collect();
+    let sizes = measure(&new, progress)?;
+    let mut sizes: Measured = new.into_iter().zip(sizes).collect();
+    for (_, folder) in &apps {
+        if let Some(&size) = measured.get(folder) {
+            sizes.insert(folder.clone(), size);
+        }
+    }
+    let apps = apps.into_iter().map(|(name, folder)| (name, sizes[&folder]));
+    Ok((apps.filter(|&(_, size)| size > 0).collect(), sizes))
 }
 
 fn installed_apps() -> windows::core::Result<Vec<(String, PathBuf)>> {
@@ -172,21 +224,29 @@ mod tests {
 
     #[test]
     fn the_gap_is_divided_into_what_is_known_and_the_rest() {
-        assert_eq!(divide(0, Vec::new(), 5), None);
-        assert_eq!(parts(divide(100, Vec::new(), 30)), [bytes(INDEX, 30), bytes(REST, 70)]);
+        let index = |index| Known { index, ..Known::default() };
+        assert_eq!(divide(0, index(5)), None);
+        assert_eq!(parts(divide(100, index(30))), [bytes(INDEX, 30), bytes(REST, 70)]);
 
         let apps = vec![("Paint".to_owned(), 40), ("Clock".to_owned(), 5)];
-        let divided = parts(divide(100, apps, 30));
+        let divided = parts(divide(100, Known { apps, ..index(30) }));
         assert_eq!(
             divided[0].space,
             HiddenSpace::Parts(vec![bytes("Paint", 40), bytes("Clock", 5)])
         );
         assert_eq!(divided[1..], [bytes(INDEX, 30), bytes(REST, 25)]);
+
+        let everything = Known { restore_points: Some(50), ..index(30) };
+        assert_eq!(
+            parts(divide(100, everything)),
+            [bytes(RESTORE_POINTS, 50), bytes(INDEX, 30), bytes(RESERVED, 20)]
+        );
     }
 
     #[test]
     fn known_parts_larger_than_the_gap_leave_no_rest() {
-        assert_eq!(parts(divide(20, Vec::new(), 30)), [bytes(INDEX, 30)]);
+        let known = Known { index: 30, ..Known::default() };
+        assert_eq!(parts(divide(20, known)), [bytes(INDEX, 30)]);
     }
 
     #[test]
@@ -203,19 +263,28 @@ mod tests {
             assert!(!installed_apps().unwrap().is_empty());
         }
         let tree = Tree::from_files(PathBuf::from(r"C:\"), &[("Windows/SystemApps/x", 1)]);
-        assert_eq!(store_apps(&tree, &Progress::default()).unwrap(), []);
+        let (apps, measured) = store_apps(&tree, &Measured::new(), &Progress::default()).unwrap();
+        assert!(apps.is_empty() && measured.is_empty());
     }
 
     #[test]
     fn every_part_is_explained_by_where_it_is() {
-        let mut tree = Tree::from_files(PathBuf::from(r"C:\"), &[("a", 1)]);
-        tree.add_hidden(&divide(100, vec![("Paint".to_owned(), 40)], 30).unwrap());
-        let id = |name: &str| {
-            tree.descendants(ROOT).find(|&id| tree.name(id) == name).expect("not in the tree")
-        };
-        assert_eq!(explain(&tree, id("Paint")), explain(&tree, id(APPS)));
-        let texts = [ALL, APPS, INDEX, REST].map(|name| explain(&tree, id(name)));
-        for (i, text) in texts.iter().enumerate() {
+        let apps = vec![("Paint".to_owned(), 40)];
+        let mut texts = Vec::new();
+        for (restore_points, names) in [
+            (None, vec!["Paint", ALL, APPS, INDEX, REST]),
+            (Some(10), vec![RESTORE_POINTS, RESERVED]),
+        ] {
+            let mut tree = Tree::from_files(PathBuf::from(r"C:\"), &[("a", 1)]);
+            let known = Known { apps: apps.clone(), index: 30, restore_points };
+            tree.add_hidden(&divide(100, known).unwrap());
+            texts.extend(names.into_iter().map(|name| {
+                let id = tree.descendants(ROOT).find(|&id| tree.name(id) == name);
+                explain(&tree, id.expect("not in the tree"))
+            }));
+        }
+        assert_eq!(texts[0], texts[2], "an app is explained like all of them");
+        for (i, text) in texts.iter().enumerate().skip(1) {
             assert!(!texts[i + 1..].contains(text));
         }
     }

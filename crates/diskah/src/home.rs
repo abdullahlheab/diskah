@@ -12,12 +12,15 @@ use crate::app::top_bar;
 use crate::drives::Drive;
 use crate::scans::{Scans, State};
 use crate::settings::Settings;
+use crate::sys::admin;
 use crate::task::Task;
 use crate::theme;
 
 pub enum Action {
     Open(PathBuf),
     OpenSettings,
+    /// Start again with administrator rights.
+    Administrator,
 }
 
 pub type ListDrives = Arc<dyn Fn() -> Vec<Drive> + Send + Sync>;
@@ -41,6 +44,11 @@ impl Home {
         let list_drives = self.list_drives.clone();
         self.loading = Some(Task::spawn(ctx, move || list_drives()));
         self.error = error;
+    }
+
+    /// Shows what went wrong.
+    pub fn complain(&mut self, error: String) {
+        self.error = Some(error);
     }
 
     pub fn drive(&self, path: &Path) -> Option<&Drive> {
@@ -121,10 +129,20 @@ impl Home {
         }
 
         ui.add_space(4.0);
-        let choose = egui::Button::new("Choose a folder…").min_size(egui::vec2(140.0, 32.0));
-        if ui.add_enabled(self.picking.is_none(), choose).clicked() {
-            self.picking = Some(Task::spawn(ui.ctx(), || rfd::FileDialog::new().pick_folder()));
-        }
+        ui.horizontal(|ui| {
+            let button = |text| egui::Button::new(text).min_size(egui::vec2(140.0, 32.0));
+            if ui.add_enabled(self.picking.is_none(), button("Choose a folder…")).clicked() {
+                self.picking = Some(Task::spawn(ui.ctx(), || rfd::FileDialog::new().pick_folder()));
+            }
+            if admin::can_restart() {
+                let restart = ui.add(button("Restart as administrator"));
+                let hint = "Scans drives faster, sees into protected folders and shows how much \
+                            space restore points take.";
+                if restart.on_hover_text(hint).clicked() {
+                    *action = Some(Action::Administrator);
+                }
+            }
+        });
 
         let recent: Vec<_> = settings
             .recent
@@ -196,7 +214,7 @@ fn describe(scan: Option<&State>) -> String {
                 None => format!("Scanning…  ·  {files} files"),
             }
         }
-        Some(State::Ready { results, since }) => {
+        Some(State::Ready { results, since, .. }) => {
             format!("{} files  ·  scanned {}", format_count(results.files()), ago(since.elapsed()))
         }
         Some(State::Failed(error)) => format!("{error}. Click to try again."),

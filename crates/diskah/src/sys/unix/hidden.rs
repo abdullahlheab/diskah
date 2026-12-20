@@ -5,16 +5,25 @@ use diskah_core::{Hidden, HiddenSpace, Progress, ROOT, Scan, ScanError};
 
 use crate::drives::Drive;
 
+/// Nothing here takes so long that it has to be remembered.
+#[derive(Default)]
+pub struct Measured;
+
 /// Adds the space that is in use on `drive` but missing from its scan.
 ///
 /// Does nothing for network drives, where it can be other people's files.
-pub fn add(scan: &mut Scan, drive: &Drive, _: &Progress) -> Result<(), ScanError> {
+pub fn add(
+    scan: &mut Scan,
+    drive: &Drive,
+    _: &Measured,
+    _: &Progress,
+) -> Result<Measured, ScanError> {
     let gap = drive.used().saturating_sub(scan.tree.node(ROOT).allocated);
     if drive.local && gap > 0 {
         let name = "Not visible".to_owned();
         scan.tree.add_hidden(&Hidden { name, space: HiddenSpace::Bytes(gap) });
     }
-    Ok(())
+    Ok(Measured)
 }
 
 #[cfg(test)]
@@ -32,7 +41,7 @@ mod tests {
         let mut scan = scan(dir.path(), &progress).unwrap();
         let path = PathBuf::from("/");
         let drive = Drive { path, label: String::new(), total: used, free: 0, serial: 0, local };
-        add(&mut scan, &drive, &progress).unwrap();
+        add(&mut scan, &drive, &Measured, &progress).unwrap();
         scan
     }
 

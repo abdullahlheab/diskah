@@ -1,4 +1,9 @@
+mod journal;
+mod ntfs;
+mod volume;
+
 use std::cell::RefCell;
+use std::collections::HashSet;
 use std::ffi::{OsStr, OsString};
 use std::mem::offset_of;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
@@ -14,11 +19,15 @@ use windows_sys::Win32::Foundation::{
 use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS,
     FILE_ATTRIBUTE_RECALL_ON_OPEN, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS,
-    FILE_ID_BOTH_DIR_INFO, FILE_LIST_DIRECTORY, FILE_SHARE_DELETE, FILE_SHARE_READ,
-    FILE_SHARE_WRITE, FILE_STANDARD_INFO, FileIdBothDirectoryInfo, FileStandardInfo,
-    GetFileInformationByHandleEx, GetVolumeInformationW, GetVolumePathNameW, OPEN_EXISTING,
+    FILE_FLAG_OPEN_REPARSE_POINT, FILE_ID_BOTH_DIR_INFO, FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES,
+    FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_STANDARD_INFO,
+    FileIdBothDirectoryInfo, FileStandardInfo, GetFileInformationByHandleEx, GetVolumeInformationW,
+    GetVolumePathNameW, OPEN_EXISTING,
 };
 
+use self::journal::Journal;
+pub(crate) use self::journal::Moment;
+pub(crate) use self::volume::read_file_table;
 use crate::tree::{Entry, Flags, Listing};
 
 const FILE_SUPPORTS_HARD_LINKS: u32 = 0x0040_0000;
@@ -82,34 +91,112 @@ impl Folder {
     fn wide(&self) -> Vec<u16> {
         self.0.as_os_str().encode_wide().chain([0]).collect()
     }
+
+    /// The top folder of the drive it is on, with a zero at the end.
+    fn volume_root(&self) -> Option<Vec<u16>> {
+        let path = self.wide();
+        let mut root = vec![0u16; path.len().max(261)];
+        // SAFETY: the path is null-terminated and the length matches the buffer.
+        let known =
+            unsafe { GetVolumePathNameW(path.as_ptr(), root.as_mut_ptr(), root.len() as u32) };
+        if known == 0 {
+            return None;
+        }
+        root.truncate(root.iter().position(|&unit| unit == 0)? + 1);
+        Some(root)
+    }
+
+    fn journal(&self) -> Option<Journal> {
+        let root = self.volume_root()?;
+        Journal::open(Path::new(&OsString::from_wide(&root[..root.len() - 1])))
+    }
+}
+
+/// This moment in the drive's list of changes, if it keeps one.
+pub(crate) fn now(folder: &Folder) -> Option<Moment> {
+    folder.journal().map(|journal| journal.now())
+}
+
+/// What changed on the drive since then, and the folders around it. They have
+/// the same numbers as in a [`Listing`]. `None` if that is not known any more.
+pub(crate) fn changes_since(folder: &Folder, then: Moment) -> Option<HashSet<u64>> {
+    let mut changed = HashSet::new();
+    folder.journal()?.since(then, |change| changed.extend([change.file, change.folder]))?;
+    Some(changed)
 }
 
 pub(crate) struct Volume {
     hard_links: bool,
+    /// Files that a program is still writing to, if the drive can tell.
+    open: Option<HashSet<u64>>,
 }
+
+/// Where the drive keeps a list of changes, files at least this large are looked
+/// at one by one. One that has been open for long may no longer be in the list.
+const LARGE: u64 = 32 << 20;
 
 impl Volume {
     pub fn of(folder: &Folder) -> Self {
-        let path = folder.wide();
-        let mut root = vec![0u16; path.len().max(261)];
         let mut features = 0;
-        // SAFETY: both strings are null-terminated, the length matches the
-        // buffer, and the API accepts null for every output not wanted.
-        let known = unsafe {
-            GetVolumePathNameW(path.as_ptr(), root.as_mut_ptr(), root.len() as u32) != 0
-                && GetVolumeInformationW(
-                    root.as_ptr(),
-                    ptr::null_mut(),
-                    0,
-                    ptr::null_mut(),
-                    ptr::null_mut(),
-                    &mut features,
-                    ptr::null_mut(),
-                    0,
-                ) != 0
-        };
-        Self { hard_links: known && features & FILE_SUPPORTS_HARD_LINKS != 0 }
+        // SAFETY: the path is null-terminated, and the API accepts null for
+        // every output not wanted.
+        let known = folder.volume_root().is_some_and(|root| unsafe {
+            GetVolumeInformationW(
+                root.as_ptr(),
+                ptr::null_mut(),
+                0,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                &mut features,
+                ptr::null_mut(),
+                0,
+            ) != 0
+        });
+        let hard_links = known && features & FILE_SUPPORTS_HARD_LINKS != 0;
+        let open = folder.journal().filter(|_| hard_links).and_then(|journal| still_open(&journal));
+        Self { hard_links, open }
     }
+}
+
+/// Files that were changed by a program that has not closed them since.
+fn still_open(journal: &Journal) -> Option<HashSet<u64>> {
+    const LAST: i64 = 32 << 20;
+    let mut open = HashSet::new();
+    let read = journal.last(LAST, |change| {
+        if change.closed {
+            open.remove(&change.file);
+        } else {
+            open.insert(change.file);
+        }
+    });
+    read.ok().map(|()| open)
+}
+
+/// Windows writes down the size of a file in its folder only once it is closed.
+/// This asks for the real ones where it may matter.
+pub(crate) fn correct(folder: &Folder, volume: &Volume, listing: &mut Listing) {
+    let Some(open) = &volume.open else { return };
+    let outdated = |entry: &Entry| {
+        entry.flags == Flags::default() && (entry.size >= LARGE || open.contains(&entry.file_id))
+    };
+    if !listing.entries.iter().any(outdated) {
+        return;
+    }
+    let sizes: Vec<Option<(u64, u64)>> = listing
+        .iter()
+        .map(|(name, entry)| outdated(entry).then(|| file_size(&folder.join(name)))?)
+        .collect();
+    for (entry, size) in listing.entries.iter_mut().zip(sizes) {
+        (entry.size, entry.allocated) = size.unwrap_or((entry.size, entry.allocated));
+    }
+}
+
+/// Length of a file and the space it takes, asked from the file itself.
+pub(crate) fn file_size(file: &Folder) -> Option<(u64, u64)> {
+    let info =
+        standard_info(&open(file, FILE_READ_ATTRIBUTES, FILE_FLAG_OPEN_REPARSE_POINT).ok()?)?;
+    let (size, allocated) = (info.EndOfFile.max(0) as u64, info.AllocationSize.max(0) as u64);
+    Some((size, allocated))
 }
 
 thread_local! {
@@ -118,8 +205,8 @@ thread_local! {
 }
 
 pub(crate) fn list(folder: &Folder, volume: &Volume, out: &mut Listing) -> io::Result<()> {
-    let handle = open(folder)?;
-    out.own_size = allocated(&handle);
+    let handle = open(folder, FILE_LIST_DIRECTORY, 0)?;
+    out.own_size = standard_info(&handle).map_or(0, |info| info.AllocationSize.max(0) as u64);
     BUFFER.with_borrow_mut(|buffer| {
         let mut first = true;
         loop {
@@ -157,33 +244,33 @@ pub(crate) fn list(folder: &Folder, volume: &Volume, out: &mut Listing) -> io::R
     })
 }
 
-/// Space taken by an open file or by a folder's own list of contents.
-fn allocated(handle: &OwnedHandle) -> u64 {
+/// For a folder, the space is that of its own list of contents.
+fn standard_info(handle: &OwnedHandle) -> Option<FILE_STANDARD_INFO> {
     let mut info = FILE_STANDARD_INFO::default();
-    // SAFETY: the handle is open and `info` is writable for its size. If the
-    // call fails, `info` stays zero.
-    unsafe {
+    // SAFETY: the handle is open and `info` is writable for its size.
+    let filled = unsafe {
         GetFileInformationByHandleEx(
             handle.as_raw_handle(),
             FileStandardInfo,
             (&raw mut info).cast(),
             size_of_val(&info) as u32,
-        );
-    }
-    info.AllocationSize.max(0) as u64
+        )
+    };
+    (filled != 0).then_some(info)
 }
 
-fn open(folder: &Folder) -> io::Result<OwnedHandle> {
-    let path = folder.wide();
+/// Opens a folder, or a file for which `access` only allows to ask about it.
+fn open(path: &Folder, access: u32, flags: u32) -> io::Result<OwnedHandle> {
+    let path = path.wide();
     // SAFETY: `path` is null-terminated and outlives the call.
     let handle = unsafe {
         CreateFileW(
             path.as_ptr(),
-            FILE_LIST_DIRECTORY,
+            access,
             FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
             ptr::null(),
             OPEN_EXISTING,
-            FILE_FLAG_BACKUP_SEMANTICS,
+            FILE_FLAG_BACKUP_SEMANTICS | flags,
             ptr::null_mut(),
         )
     };
@@ -217,7 +304,7 @@ unsafe fn read_records(buffer: &[u64], volume: &Volume, out: &mut Listing) {
                 size: if is_dir { 0 } else { info.EndOfFile.max(0) as u64 },
                 allocated: if is_dir { 0 } else { info.AllocationSize.max(0) as u64 },
                 modified: unix_seconds(info.LastWriteTime),
-                file_id: if is_dir || !volume.hard_links { 0 } else { info.FileId as u64 },
+                file_id: if volume.hard_links { info.FileId as u64 } else { 0 },
                 flags,
             };
             out.push(&OsString::from_wide(name), entry);

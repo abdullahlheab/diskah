@@ -1,9 +1,10 @@
 //! Scans real temporary folders, to check what only the filesystem can tell.
 
 use std::fs;
+use std::io::Write;
 use std::path::Path;
 
-use diskah_core::{Flags, NodeId, Progress, ROOT, Scan, ScanError, Tree, measure, scan};
+use diskah_core::{Flags, NodeId, Progress, ROOT, Scan, ScanError, Tree, measure, rescan, scan};
 
 fn scan_ok(path: &Path) -> Scan {
     scan(path, &Progress::default()).expect("scan failed")
@@ -100,6 +101,35 @@ fn hard_links_take_space_once() {
     assert_eq!(tree.node(ROOT).allocated, tree.node(original).allocated);
 }
 
+/// Windows lists the size that a file had when it was last closed, and only
+/// under the name by which it was opened.
+#[test]
+fn sizes_are_right_even_where_they_are_listed_wrongly() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = |name: &str| dir.path().join(name);
+    fs::create_dir(path("sub")).unwrap();
+    fs::write(path("one"), vec![1; 10_000]).unwrap();
+    fs::hard_link(path("one"), path("sub/other")).unwrap();
+    fs::write(path("one"), vec![1; 300_000]).unwrap();
+    let mut growing = fs::File::create(path("growing")).unwrap();
+    growing.write_all(&[1; 100_000]).unwrap();
+
+    let first = scan_ok(dir.path());
+    let size = |scan: &Scan, name: &str| scan.tree.node(find(&scan.tree, name)).size;
+    assert_eq!([size(&first, "one"), size(&first, "sub/other")], [300_000; 2]);
+    if cfg!(windows) && first.memory.is_none() {
+        // Nobody can say which files are open.
+        assert!(std::env::var_os("CI").is_some(), "no journal");
+        return;
+    }
+    assert_eq!(size(&first, "growing"), 100_000);
+
+    growing.write_all(&[1; 400_000]).unwrap();
+    let again = rescan(&first.tree, first.memory.as_ref(), &Progress::default()).unwrap();
+    assert_eq!(size(&again, "growing"), 500_000);
+    assert!(again.tree.node(find(&again.tree, "growing")).allocated >= 500_000);
+}
+
 /// Copying a file on a Mac makes a clone: no second copy of what is in it.
 #[test]
 #[cfg(target_os = "macos")]
@@ -162,4 +192,50 @@ fn cancelling_stops_the_scan() {
     let progress = Progress::default();
     progress.cancel();
     assert!(matches!(scan(dir.path(), &progress), Err(ScanError::Cancelled)));
+}
+
+/// Path, size, space, date and flags of everything in a tree.
+fn contents(tree: &Tree) -> Vec<(std::path::PathBuf, u64, u64, u32, Flags)> {
+    let mut all: Vec<_> = std::iter::once(ROOT)
+        .chain(tree.descendants(ROOT))
+        .map(|id| {
+            let node = tree.node(id);
+            (tree.path(id), node.size, node.allocated, node.modified, node.flags)
+        })
+        .collect();
+    all.sort_by(|a, b| a.0.cmp(&b.0));
+    all
+}
+
+#[test]
+fn scanning_again_finds_every_change() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = |name: &str| dir.path().join(name);
+    for folder in ["same/inner", "moved/inner", "gone/inner", "changed"] {
+        fs::create_dir_all(path(folder)).unwrap();
+        for name in ["one", "two"] {
+            fs::write(path(folder).join(name), vec![1; 50_000]).unwrap();
+        }
+    }
+    fs::hard_link(path("changed/one"), path("same/inner/link")).unwrap();
+    let first = scan_ok(dir.path());
+    let again = rescan(&first.tree, first.memory.as_ref(), &Progress::default()).unwrap();
+    assert_eq!(contents(&again.tree), contents(&first.tree));
+    assert_eq!(again.folder_lists, first.folder_lists);
+
+    fs::create_dir(path("new")).unwrap();
+    fs::write(path("new/file"), vec![1; 70_000]).unwrap();
+    fs::rename(path("moved"), path("new/place")).unwrap();
+    fs::remove_dir_all(path("gone")).unwrap();
+    // So that another name of the same file has to stand for it.
+    fs::remove_file(path("changed/one")).unwrap();
+    fs::write(path("changed/two"), vec![1; 90_000]).unwrap();
+
+    let again = rescan(&again.tree, again.memory.as_ref(), &Progress::default()).unwrap();
+    let fresh = scan_ok(dir.path());
+    assert_eq!(contents(&again.tree), contents(&fresh.tree));
+    assert_eq!(again.folder_lists, fresh.folder_lists);
+    assert!(again.unreadable.is_empty());
+    let link = again.tree.node(find(&again.tree, "same/inner/link"));
+    assert!(link.allocated >= 50_000 && !link.flags.contains(Flags::EXTRA_LINK));
 }

@@ -27,6 +27,7 @@ pub enum State {
     Running(Running),
     Ready {
         results: Box<Results>,
+        measured: hidden::Measured,
         since: Instant,
     },
     /// On request, so it should not start again by itself.
@@ -38,20 +39,51 @@ pub struct Running {
     pub progress: Arc<Progress>,
     /// Space in use, known in advance only for whole drives.
     expected: Option<u64>,
-    task: Task<Result<Box<Results>, ScanError>>,
+    task: Task<Result<(Box<Results>, hidden::Measured), ScanError>>,
+}
+
+/// A scan that is about to be replaced by a new one of the same folder.
+struct Earlier {
+    results: Box<Results>,
+    measured: hidden::Measured,
+    /// Whether to read everything again, and not only what changed.
+    everything: bool,
 }
 
 impl Running {
-    fn start(ctx: &egui::Context, folder: PathBuf, expected: Option<u64>) -> Self {
+    fn start(
+        ctx: &egui::Context,
+        folder: PathBuf,
+        expected: Option<u64>,
+        earlier: Option<Earlier>,
+    ) -> Self {
         let progress = Arc::new(Progress::default());
         let task = Task::spawn(ctx, {
             let progress = progress.clone();
             move || {
-                let mut scan = scan(&folder, &progress)?;
+                let (mut place, mut measured) = (None, hidden::Measured::default());
+                let mut scan = match earlier {
+                    Some(earlier) => {
+                        place = Some(earlier.results.place());
+                        if earlier.everything || !earlier.results.can_be_updated() {
+                            // Two big ones at the same time take a lot of memory.
+                            drop(earlier);
+                            scan(&folder, &progress)?
+                        } else {
+                            measured = earlier.measured;
+                            earlier.results.scan_again(&progress)?
+                        }
+                    }
+                    None => scan(&folder, &progress)?,
+                };
                 if let Some(drive) = drives::at(&folder) {
-                    hidden::add(&mut scan, &drive, &progress)?;
+                    measured = hidden::add(&mut scan, &drive, &measured, &progress)?;
                 }
-                Ok(Box::new(Results::new(scan)))
+                let mut results = Results::new(scan);
+                if let Some(place) = place {
+                    results.go_to(place);
+                }
+                Ok((Box::new(results), measured))
             }
         });
         Self { progress, expected, task }
@@ -75,9 +107,29 @@ impl Drop for Running {
 impl Scans {
     /// Scans `folder`, instead of any earlier scan of it.
     pub fn start(&mut self, ctx: &egui::Context, folder: PathBuf, drive: Option<Drive>) {
-        self.0.retain(|entry| entry.drive.is_some() && entry.folder != folder);
+        self.replace(ctx, folder, drive, true);
+    }
+
+    /// Scans `folder` again, only looking at what changed unless `everything`
+    /// is to be read. The results will show the same place as before.
+    pub fn replace(
+        &mut self,
+        ctx: &egui::Context,
+        folder: PathBuf,
+        drive: Option<Drive>,
+        everything: bool,
+    ) {
+        let (mut others, mut earlier) = (Vec::new(), None);
+        for entry in self.0.drain(..) {
+            if entry.folder != folder {
+                others.extend(entry.drive.is_some().then_some(entry));
+            } else if let State::Ready { results, measured, .. } = entry.state {
+                earlier = Some(Earlier { results, measured, everything });
+            }
+        }
+        self.0 = others;
         let expected = drive.as_ref().map(Drive::used);
-        let state = State::Running(Running::start(ctx, folder.clone(), expected));
+        let state = State::Running(Running::start(ctx, folder.clone(), expected, earlier));
         self.0.push(Entry { folder, drive, state });
     }
 
@@ -121,7 +173,9 @@ impl Scans {
             let State::Running(running) = &entry.state else { continue };
             let Some(result) = running.task.poll() else { continue };
             entry.state = match result {
-                Ok(results) => State::Ready { results, since: Instant::now() },
+                Ok((results, measured)) => {
+                    State::Ready { results, measured, since: Instant::now() }
+                }
                 Err(ScanError::Cancelled) => State::Stopped,
                 Err(error) => State::Failed(error.to_string()),
             };

@@ -4,8 +4,8 @@ use std::path::PathBuf;
 
 use diskah_core::treemap::{Content, View};
 use diskah_core::{
-    Flags, Found, Kind, KindTotal, Kinds, Metric, NodeId, ROOT, Scan, Sort, SortBy, format_count,
-    format_date, format_size, totals_by_extension,
+    Flags, Found, Kind, KindTotal, Kinds, Metric, NodeId, Progress, ROOT, Scan, ScanError, Sort,
+    SortBy, format_count, format_date, format_size, rescan, totals_by_extension,
 };
 use eframe::egui::{
     self, Align, Key, Label, Layout, Modifiers, Panel, Response, RichText, ScrollArea, Sense, Ui,
@@ -19,7 +19,9 @@ use crate::drives;
 use crate::picked::{Added, CtrlTap, Keys, Picked, Undone};
 use crate::search::{Search, Typed};
 use crate::settings::{Deleting, Settings};
-use crate::sys::{BIN, CTRL, FILE_MANAGER, MORE_ACCESS, RESCAN_KEY, hidden, shell};
+use crate::sys::{
+    BIN, CTRL, FILE_MANAGER, FULL_RESCAN_KEY, MORE_ACCESS, RESCAN_KEY, admin, hidden, shell,
+};
 use crate::table::{
     HEADER_HEIGHT, Mark, ROW_HEIGHT, Title, header, name_cell, number, share_cell, swatch, table,
 };
@@ -34,7 +36,12 @@ const MOST_FOUND: usize = 10_000;
 /// Reasons to leave the results screen.
 pub enum Exit {
     Home,
-    Rescan,
+    Rescan {
+        /// And not only look at what changed, as far as that is known.
+        everything: bool,
+    },
+    /// Start again with administrator rights.
+    Administrator,
     OpenSettings,
 }
 
@@ -130,6 +137,25 @@ pub struct Results {
     notice: Option<(String, bool)>,
 }
 
+/// What is being looked at, to look at the same in another scan.
+pub struct Place {
+    folder: PathBuf,
+    selected: Option<PathBuf>,
+    highlight: Option<Highlight>,
+    search: Search,
+    tab: Tab,
+    sorts: [Sort; 3],
+    sort_types: (TypesBy, bool),
+}
+
+#[cfg(test)]
+impl Place {
+    /// Whether it is the list of largest files in this folder.
+    pub fn is_at(&self, folder: &std::path::Path) -> bool {
+        self.folder == folder && self.tab == Tab::LargestFiles
+    }
+}
+
 /// Table contents, recomputed only when what they depend on changes.
 #[derive(Default)]
 struct Lists {
@@ -178,6 +204,47 @@ impl Results {
             running: None,
             notice: None,
         }
+    }
+
+    /// Whether [`Self::scan_again`] is any faster than a new scan.
+    pub fn can_be_updated(&self) -> bool {
+        self.scan.memory.is_some()
+    }
+
+    /// Looks only at what changed since the scan.
+    pub fn scan_again(&self, progress: &Progress) -> Result<Scan, ScanError> {
+        rescan(&self.scan.tree, self.scan.memory.as_ref(), progress)
+    }
+
+    pub fn place(&self) -> Place {
+        let tree = &self.scan.tree;
+        Place {
+            folder: tree.path(self.folder),
+            selected: self.selected.map(|id| tree.path(id)),
+            highlight: self.highlight.clone(),
+            search: self.search.without_matches(),
+            tab: self.tab,
+            sorts: self.sorts,
+            sort_types: self.sort_types,
+        }
+    }
+
+    /// Shows `place`, or else the closest there still is.
+    pub fn go_to(&mut self, place: Place) {
+        let tree = &self.scan.tree;
+        let is_folder = |&id: &NodeId| tree.node(id).is_dir();
+        let mut folders = place.folder.ancestors();
+        self.folder = folders.find_map(|path| tree.find(path).filter(is_folder)).unwrap_or(ROOT);
+        self.selected = place.selected.and_then(|path| tree.find(&path)).filter(|&id| id != ROOT);
+        self.scroll_to = self.selected;
+        self.highlight = place.highlight;
+        self.search = place.search;
+        (self.tab, self.sorts, self.sort_types) = (place.tab, place.sorts, place.sort_types);
+    }
+
+    /// Shows what went wrong.
+    pub fn complain(&mut self, error: String) {
+        self.notice = Some((error, true));
     }
 
     pub fn files(&self) -> u64 {
@@ -311,7 +378,7 @@ impl Results {
                 // Only scans of whole drives are still there on return.
                 let is_lost = match exit {
                     Exit::Home => drives::at(tree.root_path()).is_none(),
-                    Exit::Rescan => true,
+                    Exit::Rescan { .. } | Exit::Administrator => true,
                     Exit::OpenSettings => false,
                 };
                 if !is_lost || self.picked.items().is_empty() {
@@ -431,7 +498,7 @@ impl Results {
 
     fn report(&mut self, result: std::io::Result<()>) {
         if let Err(error) = result {
-            self.notice = Some((error.to_string(), true));
+            self.complain(error.to_string());
         }
     }
 
@@ -590,8 +657,10 @@ impl Results {
         }
 
         let pressed = |modifiers, key| ui.ctx().input_mut(|i| i.consume_key(modifiers, key));
-        if pressed(Modifiers::NONE, Key::F5) || pressed(Modifiers::COMMAND, Key::R) {
-            actions.push(Action::Leave(Exit::Rescan));
+        // Without Shift, it would not matter whether that is held down.
+        let everything = pressed(Modifiers::SHIFT, Key::F5);
+        if everything || pressed(Modifiers::NONE, Key::F5) || pressed(Modifiers::COMMAND, Key::R) {
+            actions.push(Action::Leave(Exit::Rescan { everything }));
         }
         if pressed(Modifiers::COMMAND, Key::F) {
             self.search.start_typing(ui.ctx());
@@ -730,8 +799,12 @@ impl Results {
                 if ui.button("Settings").clicked() {
                     right.push(Action::Leave(Exit::OpenSettings));
                 }
-                if ui.button("Rescan").on_hover_text(RESCAN_KEY).clicked() {
-                    right.push(Action::Leave(Exit::Rescan));
+                let mut hint = RESCAN_KEY.to_owned();
+                if let Some(key) = FULL_RESCAN_KEY.filter(|_| self.can_be_updated()) {
+                    hint += &format!(". Looks only at what changed. {key} reads everything again.");
+                }
+                if ui.button("Rescan").on_hover_text(hint).clicked() {
+                    right.push(Action::Leave(Exit::Rescan { everything: false }));
                 }
                 let total = tree.node(self.folder).weight(settings.metric);
                 ui.strong(format_size(total));
@@ -756,14 +829,14 @@ impl Results {
                 ui.set_min_size(size);
                 match picking {
                     true => self.picked_bar(ui, settings, actions),
-                    false => self.status(ui),
+                    false => self.status(ui, actions),
                 }
             });
         });
     }
 
     /// From right to left.
-    fn status(&self, ui: &mut Ui) {
+    fn status(&self, ui: &mut Ui, actions: &mut Vec<Action>) {
         let palette = theme::palette(ui);
         let root = self.scan.tree.node(ROOT);
         let summary = format!(
@@ -772,7 +845,7 @@ impl Results {
             self.scan.elapsed.as_secs_f32()
         );
         ui.label(RichText::new(summary).small().color(palette.ink_soft));
-        self.unreadable_folders(ui);
+        self.unreadable_folders(ui, actions);
         ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
             if let Some((text, is_error)) = &self.notice {
                 let color = if *is_error { palette.danger } else { palette.ink };
@@ -843,7 +916,7 @@ impl Results {
     }
 
     /// Says what the scan could not see, so totals are not mistaken for all.
-    fn unreadable_folders(&self, ui: &mut Ui) {
+    fn unreadable_folders(&self, ui: &mut Ui, actions: &mut Vec<Action>) {
         let unreadable = self.scan.unreadable.len();
         if unreadable == 0 {
             return;
@@ -852,7 +925,18 @@ impl Results {
             1 => "1 folder could not be read".to_owned(),
             n => format!("{} folders could not be read", format_count(n as u64)),
         };
-        let label = ui.add(Label::new(RichText::new(folders).small()).sense(Sense::hover()));
+        let folders = RichText::new(folders).small();
+        let label = if admin::can_restart() {
+            let label = ui.link(folders);
+            egui::Popup::menu(&label).show(|ui| {
+                if ui.button("Restart as administrator").clicked() {
+                    actions.push(Action::Leave(Exit::Administrator));
+                }
+            });
+            label
+        } else {
+            ui.add(Label::new(folders).sense(Sense::hover()))
+        };
         label.on_hover_ui(|ui| {
             ui.set_max_width(380.0);
             let tree = &self.scan.tree;
@@ -1477,10 +1561,8 @@ mod tests {
     }
 
     fn harness(tree: Tree, deleting: Deleting) -> Harness<'static, State> {
-        let scan =
-            Scan { tree, elapsed: Duration::from_secs(1), unreadable: Vec::new(), folder_lists: 0 };
         let state = State {
-            results: Results::new(scan),
+            results: Results::new(Scan::of(tree)),
             settings: Settings { deleting, ..Settings::default() },
         };
         let mut harness = Harness::builder().with_size([1100.0, 700.0]).build_ui_state(
