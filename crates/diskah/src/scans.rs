@@ -61,7 +61,7 @@ impl Running {
         let task = Task::spawn(ctx, {
             let progress = progress.clone();
             move || {
-                let (mut place, mut measured) = (None, hidden::Measured::default());
+                let (mut place, mut measured) = (None, Default::default());
                 let mut scan = match earlier {
                     Some(earlier) => {
                         place = Some(earlier.results.place());
