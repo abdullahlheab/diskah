@@ -217,32 +217,45 @@ unsafe fn read_effect(data: HANDLE) -> Option<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::ffi::CString;
     use std::path::Path;
     use std::process::Command;
+    use std::time::Instant;
     use std::{env, fs};
 
     use windows::Win32::Foundation::GENERIC_ALL;
+    use windows::Win32::System::Ole::OleInitialize;
     use windows::Win32::System::StationsAndDesktops::{
         CreateDesktopW, CreateWindowStationW, DESKTOP_CONTROL_FLAGS, GetProcessWindowStation,
         SetProcessWindowStation, SetThreadDesktop,
     };
-    use windows::core::{PCWSTR, w};
+    use windows::Win32::UI::Shell::{
+        BHID_SFUIObject, CMF_NORMAL, CMINVOKECOMMANDINFO, IContextMenu, IShellItem,
+        SHCreateItemFromParsingName,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreatePopupMenu, DestroyMenu, DispatchMessageW, MSG, PM_REMOVE, PeekMessageW,
+    };
+    use windows::core::{HSTRING, PCSTR, PCWSTR, w};
 
-    /// Tells this program, when the test below starts it, that it is on its own.
+    /// Tells this program, when a test starts it, that it is on its own.
     const ALONE: &str = "DISKAH_TEST_CLIPBOARD";
 
+    /// Whether this has a clipboard that is not the user's. If not, starts the
+    /// test with this name again, where it has one.
+    ///
     /// Programs that run in the background have a clipboard of their own, so
     /// this becomes one. All of the program has to, which would be in the way
     /// of other tests.
-    #[test]
-    fn another_clipboard_takes_and_returns_files() {
+    fn has_another_clipboard(test: &str) -> bool {
         if env::var_os(ALONE).is_none() {
-            let name = "sys::windows::clipboard::tests::another_clipboard_takes_and_returns_files";
+            let name = format!("sys::windows::clipboard::tests::{test}");
             let mut alone = Command::new(env::current_exe().unwrap());
-            let output = alone.args(["--exact", name]).env(ALONE, "1").output().unwrap();
-            let text = String::from_utf8_lossy(&output.stdout);
-            assert!(output.status.success() && text.contains("1 passed"), "{text}");
-            return;
+            let output = alone.args(["--exact", &name]).env(ALONE, "1").output().unwrap();
+            let [text, errors] = [output.stdout, output.stderr]
+                .map(|bytes| String::from_utf8_lossy(&bytes).into_owned());
+            assert!(output.status.success() && text.contains("1 passed"), "{text}{errors}");
+            return false;
         }
         // SAFETY: nothing else in this program uses windows.
         unsafe {
@@ -253,7 +266,14 @@ mod tests {
             SetThreadDesktop(desktop).unwrap();
             assert_eq!(GetProcessWindowStation().unwrap(), station);
         }
+        true
+    }
 
+    #[test]
+    fn another_clipboard_takes_and_returns_files() {
+        if !has_another_clipboard("another_clipboard_takes_and_returns_files") {
+            return;
+        }
         let paths: Vec<_> = [r"C:\one.txt", r"D:\Grüße\日本語 🦀"].map(PathBuf::from).into();
         let (mut here, mut elsewhere) = (System::default(), System::default());
         here.clear();
@@ -276,32 +296,42 @@ mod tests {
         assert_eq!(here.held(), Some(theirs));
     }
 
-    /// Uses the commands of Explorer's own menus on `item`.
-    fn explorer(command: &str, item: &Path) {
-        // What it puts on the clipboard is gone when it ends, unless it is
-        // flushed. What it pastes takes a moment.
-        const SCRIPT: &str = "
-            Add-Type -AssemblyName System.Windows.Forms
-            Add-Type -Namespace Win -Name Ole -MemberDefinition `
-                '[DllImport(\"ole32.dll\")] public static extern int OleFlushClipboard();'
-            $parent, $name = (Split-Path $env:ITEM), (Split-Path $env:ITEM -Leaf)
-            $item = (New-Object -ComObject Shell.Application).NameSpace($parent).ParseName($name)
-            $item.InvokeVerb($env:COMMAND)
-            if ($env:COMMAND -ne 'paste') { exit [Win.Ole]::OleFlushClipboard() }
-            $end = (Get-Date).AddSeconds(20)
-            while (-not (Get-ChildItem $env:ITEM) -and (Get-Date) -lt $end) {
-                [Windows.Forms.Application]::DoEvents()
-                Start-Sleep -Milliseconds 100
+    /// Uses a command of Explorer's own menus on `item`, and waits for the result.
+    fn explorer(command: &str, item: &Path, is_done: impl Fn() -> bool) {
+        let command = CString::new(command).unwrap();
+        // SAFETY: the test has prepared this thread for it. The command and the
+        // messages outlive the calls that they are for.
+        unsafe {
+            let item: IShellItem = SHCreateItemFromParsingName(&HSTRING::from(item), None).unwrap();
+            let menu: IContextMenu = item.BindToHandler(None, &BHID_SFUIObject).unwrap();
+            let entries = CreatePopupMenu().unwrap();
+            menu.QueryContextMenu(entries, 0, 1, 0x7fff, CMF_NORMAL).ok().unwrap();
+            let call = CMINVOKECOMMANDINFO {
+                cbSize: mem::size_of::<CMINVOKECOMMANDINFO>() as u32,
+                lpVerb: PCSTR(command.as_ptr().cast()),
+                ..Default::default()
+            };
+            menu.InvokeCommand(&call).unwrap();
+            let end = Instant::now() + Duration::from_secs(20);
+            while !is_done() {
+                assert!(Instant::now() < end, "{command:?} takes too long");
+                let mut message = MSG::default();
+                while PeekMessageW(&mut message, None, 0, 0, PM_REMOVE).as_bool() {
+                    DispatchMessageW(&message);
+                }
+                thread::sleep(Duration::from_millis(10));
             }
-            Start-Sleep 1";
-        let mut powershell = Command::new("powershell");
-        powershell.args(["-NoProfile", "-STA", "-Command", SCRIPT]);
-        assert!(powershell.env("COMMAND", command).env("ITEM", item).status().unwrap().success());
+            DestroyMenu(entries).unwrap();
+        }
     }
 
     #[test]
-    #[ignore = "uses the real clipboard"]
-    fn the_real_clipboard_shares_files_with_other_programs() {
+    fn explorer_and_diskah_give_files_to_each_other() {
+        if !has_another_clipboard("explorer_and_diskah_give_files_to_each_other") {
+            return;
+        }
+        // SAFETY: this thread has not been prepared in another way.
+        unsafe { OleInitialize(None) }.unwrap();
         let dir = tempfile::tempdir().unwrap();
         // Explorer writes shortened names in full.
         let full = fs::canonicalize(dir.path()).unwrap().into_os_string().into_string().unwrap();
@@ -313,14 +343,15 @@ mod tests {
             fs::create_dir(&folder).unwrap();
             let held = Held { paths: vec![file.clone()], cut };
             clipboard.put(&held).unwrap();
-            explorer("paste", &folder);
-            assert_eq!(fs::read(folder.join("größe 1.txt")).unwrap(), b"text");
-            assert_eq!(file.exists(), !cut);
+            let pasted = folder.join("größe 1.txt");
+            let is_there = || fs::read(&pasted).is_ok_and(|text| text == b"text");
+            explorer("paste", &folder, || is_there() && file.exists() != cut);
 
             fs::write(&file, "text").unwrap();
-            explorer(if cut { "cut" } else { "copy" }, &file);
+            clipboard.put(&Held { paths: vec![folder.clone()], cut: false }).unwrap();
+            let is_there = || System::default().held().as_ref() == Some(&held);
+            explorer(if cut { "cut" } else { "copy" }, &file, is_there);
             assert!(!clipboard.is_unchanged());
-            assert_eq!(clipboard.held(), Some(held));
             fs::remove_dir_all(&folder).unwrap();
         }
     }
