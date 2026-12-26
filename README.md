@@ -226,7 +226,8 @@ again.
   does, as it would in Explorer or Finder.
 - The system itself and your user folder can be copied but never moved.
 - On a Mac and on Linux, cutting is only for moving files within diskah. When they go to or come from
-  another program, they are copied.
+  another program, they are copied. Keep diskah open until you have pasted: what was copied in it can
+  be gone once it is closed.
 - On Linux, two file managers do not take files that were copied in diskah: Nemo, which comes with
   Linux Mint, and Caja. The other way round works with both.
 
