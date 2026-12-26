@@ -961,7 +961,7 @@ dependencies = [
 
 [[package]]
 name = "diskah"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "arboard",
  "diskah-core",
@@ -983,7 +983,7 @@ dependencies = [
 
 [[package]]
 name = "diskah-cli"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "diskah-core",
  "ratatui",
@@ -991,7 +991,7 @@ dependencies = [
 
 [[package]]
 name = "diskah-core"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "libc",
  "miniz_oxide 0.9.1",
