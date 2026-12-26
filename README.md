@@ -225,6 +225,10 @@ again.
 - Scanning never causes OneDrive or iCloud to download anything. Copying a file that is only there
   does, as it would in Explorer or Finder.
 - The system itself and your user folder can be copied but never moved.
+- On a Mac and on Linux, cutting is only for moving files within diskah. When they go to or come from
+  another program, they are copied.
+- On Linux, two file managers do not take files that were copied in diskah: Nemo, which comes with
+  Linux Mint, and Caja. The other way round works with both.
 
 ## The code
 

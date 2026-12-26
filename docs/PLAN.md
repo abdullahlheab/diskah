@@ -29,6 +29,7 @@ From looking at files to working with them, one step at a time:
 
 - [x] Copy, cut and paste, within diskah and to and from Explorer, Finder and other file managers
 - [ ] New folder and renaming
+- [ ] Copying from diskah to Nemo and Caja, which only take files in a format of their own
 - [ ] Undoing the latest copy, move, rename or deletion
 - [ ] Dragging onto folders, and to and from other programs
 - [ ] Back and forward, and going to a folder by typing its path

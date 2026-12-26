@@ -108,7 +108,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         // The clipboard has no links in its paths.
         let folder = fs::canonicalize(dir.path()).unwrap();
-        let (ours, theirs) = (folder.join("größe 1.txt"), folder.join("theirs.txt"));
+        let (ours, theirs) = (folder.join("groß 1.txt"), folder.join("theirs.txt"));
         for file in [&ours, &theirs] {
             fs::write(file, "text").unwrap();
         }
@@ -118,7 +118,7 @@ mod tests {
             assert!(clipboard.is_unchanged());
             let expected = match cfg!(target_os = "macos") {
                 true => ours.display().to_string(),
-                false => format!("file://{}/gr%C3%B6%C3%9Fe%201.txt", folder.display()),
+                false => format!("file://{}/gro%C3%9F%201.txt", folder.display()),
             };
             assert_eq!(taken(), expected);
         }
