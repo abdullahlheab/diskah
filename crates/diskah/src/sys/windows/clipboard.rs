@@ -217,8 +217,9 @@ unsafe fn read_effect(data: HANDLE) -> Option<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::env;
+    use std::path::Path;
     use std::process::Command;
+    use std::{env, fs};
 
     use windows::Win32::Foundation::GENERIC_ALL;
     use windows::Win32::System::StationsAndDesktops::{
@@ -273,6 +274,55 @@ mod tests {
         assert!(!here.is_unchanged());
         here.clear();
         assert_eq!(here.held(), Some(theirs));
+    }
+
+    /// Uses the commands of Explorer's own menus on `item`.
+    fn explorer(command: &str, item: &Path) {
+        // What it puts on the clipboard is gone when it ends, unless it is
+        // flushed. What it pastes takes a moment.
+        const SCRIPT: &str = "
+            Add-Type -AssemblyName System.Windows.Forms
+            Add-Type -Namespace Win -Name Ole -MemberDefinition `
+                '[DllImport(\"ole32.dll\")] public static extern int OleFlushClipboard();'
+            $parent, $name = (Split-Path $env:ITEM), (Split-Path $env:ITEM -Leaf)
+            $item = (New-Object -ComObject Shell.Application).NameSpace($parent).ParseName($name)
+            $item.InvokeVerb($env:COMMAND)
+            if ($env:COMMAND -ne 'paste') { exit [Win.Ole]::OleFlushClipboard() }
+            $end = (Get-Date).AddSeconds(20)
+            while (-not (Get-ChildItem $env:ITEM) -and (Get-Date) -lt $end) {
+                [Windows.Forms.Application]::DoEvents()
+                Start-Sleep -Milliseconds 100
+            }
+            Start-Sleep 1";
+        let mut powershell = Command::new("powershell");
+        powershell.args(["-NoProfile", "-STA", "-Command", SCRIPT]);
+        assert!(powershell.env("COMMAND", command).env("ITEM", item).status().unwrap().success());
+    }
+
+    #[test]
+    #[ignore = "uses the real clipboard"]
+    fn the_real_clipboard_shares_files_with_other_programs() {
+        let dir = tempfile::tempdir().unwrap();
+        // Explorer writes shortened names in full.
+        let full = fs::canonicalize(dir.path()).unwrap().into_os_string().into_string().unwrap();
+        let path = |name: &str| Path::new(full.trim_start_matches(r"\\?\")).join(name);
+        let (file, folder) = (path("größe 1.txt"), path("folder"));
+        let mut clipboard = System::default();
+        for cut in [false, true] {
+            fs::write(&file, "text").unwrap();
+            fs::create_dir(&folder).unwrap();
+            let held = Held { paths: vec![file.clone()], cut };
+            clipboard.put(&held).unwrap();
+            explorer("paste", &folder);
+            assert_eq!(fs::read(folder.join("größe 1.txt")).unwrap(), b"text");
+            assert_eq!(file.exists(), !cut);
+
+            fs::write(&file, "text").unwrap();
+            explorer(if cut { "cut" } else { "copy" }, &file);
+            assert!(!clipboard.is_unchanged());
+            assert_eq!(clipboard.held(), Some(held));
+            fs::remove_dir_all(&folder).unwrap();
+        }
     }
 
     /// Without the clipboard itself, which belongs to the user.

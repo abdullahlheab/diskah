@@ -60,3 +60,77 @@ impl Clipboard for System {
         self.ours = None;
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::path::Path;
+    use std::process::{Command, Stdio};
+
+    /// What another program finds on the clipboard.
+    fn taken() -> String {
+        let mut program = match cfg!(target_os = "macos") {
+            true => Command::new("osascript"),
+            false => Command::new("xclip"),
+        };
+        program.args(match cfg!(target_os = "macos") {
+            true => ["-e", "POSIX path of (the clipboard as «class furl»)"].as_slice(),
+            false => &["-selection", "clipboard", "-target", "text/uri-list", "-out"],
+        });
+        let output = program.output().unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        String::from_utf8(output.stdout).unwrap().trim().to_owned()
+    }
+
+    /// Another program copies the file.
+    fn give(file: &Path) {
+        let script = format!("set the clipboard to POSIX file \"{}\"", file.display());
+        let list = file.with_extension("list");
+        fs::write(&list, format!("file://{}\r\n", file.display())).unwrap();
+        let mut program = match cfg!(target_os = "macos") {
+            true => Command::new("osascript"),
+            false => Command::new("xclip"),
+        };
+        match cfg!(target_os = "macos") {
+            true => program.args(["-e", &script]),
+            false => program
+                .args(["-selection", "clipboard", "-target", "text/uri-list", "-in"])
+                .arg(list),
+        };
+        // On Linux it stays, to answer when another program asks.
+        assert!(program.stdout(Stdio::null()).status().unwrap().success());
+    }
+
+    #[test]
+    #[ignore = "uses the real clipboard"]
+    fn the_real_clipboard_shares_files_with_other_programs() {
+        let dir = tempfile::tempdir().unwrap();
+        // The clipboard has no links in its paths.
+        let folder = fs::canonicalize(dir.path()).unwrap();
+        let (ours, theirs) = (folder.join("größe 1.txt"), folder.join("theirs.txt"));
+        for file in [&ours, &theirs] {
+            fs::write(file, "text").unwrap();
+        }
+        let mut clipboard = System::default();
+        for cut in [false, true] {
+            clipboard.put(&Held { paths: vec![ours.clone()], cut }).unwrap();
+            assert!(clipboard.is_unchanged());
+            let expected = match cfg!(target_os = "macos") {
+                true => ours.display().to_string(),
+                false => format!("file://{}/gr%C3%B6%C3%9Fe%201.txt", folder.display()),
+            };
+            assert_eq!(taken(), expected);
+        }
+
+        give(&theirs);
+        assert!(!clipboard.is_unchanged());
+        let held = Some(Held { paths: vec![theirs], cut: false });
+        assert_eq!(clipboard.held(), held);
+        clipboard.clear();
+        assert_eq!(clipboard.held(), held, "only what was put there from here is cleared");
+        clipboard.put(&Held { paths: vec![ours], cut: false }).unwrap();
+        clipboard.clear();
+        assert_eq!(clipboard.held(), None);
+    }
+}

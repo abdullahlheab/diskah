@@ -36,8 +36,15 @@ jobs:
       - name: Tests that need administrator rights
         if: runner.os == 'Windows'
         run: cargo test --release -p diskah-core -- --ignored --nocapture
-      # These leave something in the Trash, use the internet or take a while.
+      # Without a screen, there is no clipboard.
+      - name: Get a screen that only exists in memory
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install --yes --no-install-recommends xvfb xauth xclip
+      # These leave something in the Trash, use the clipboard or the internet, or
+      # take a while.
       - name: Tests that need a computer of their own
         run: >
+          ${{ runner.os == 'Linux' && 'xvfb-run --auto-servernum' || '' }}
           cargo test -p diskah -- --ignored --nocapture
           recycling_moves another_drive_has nearly_everything_used a_large_file_arrives
+          the_real_clipboard
